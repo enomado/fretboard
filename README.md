@@ -31,3 +31,8 @@ The debug APK is written to `target/debug/apk/fretboard.apk`.
 ## Screenshot
 
 ![screenshot](screenshot.png)
+
+## License
+
+Licensed under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

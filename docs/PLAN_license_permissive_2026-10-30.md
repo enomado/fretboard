@@ -38,7 +38,7 @@
 ## Очередь
 
 <!-- AUTORUN_TASKS_START -->
-- [ ] `license-files`: LICENSE-MIT, LICENSE-APACHE, поле `license` во всех
+- [x] `license-files`: LICENSE-MIT, LICENSE-APACHE, поле `license` во всех
   `Cargo.toml` (корень, `probes/*`, прочие крейты), раздел License в README.
   Проверка: `cargo metadata` показывает лицензию у всех своих пакетов.
 - [ ] `yinfft-clean-room`: переписать `spectral_weight` по формуле Терхардта,
@@ -64,7 +64,15 @@
 
 ## Состояние
 
-Серия `fretboard-license` заведена 2026-10-30. Пока ничего не сделано.
+2026-10-30, сессия 1: `license-files` завершён. Добавлены `LICENSE-MIT`
+(правообладатель «The fretboard authors»), официальный текст `LICENSE-APACHE`,
+`license = "MIT OR Apache-2.0"` в обоих `Cargo.toml` и раздел License в README.
+Проверка: `cargo metadata --format-version 1 --no-deps --offline --locked`
+отдельно для корневого манифеста и `probes/lifecycle_probe/Cargo.toml` —
+оба своих пакета (`fretboard`, `lifecycle_probe`) возвращают нужную лицензию.
+`git diff --check` пройден. Сборка, DSP-тесты и бенчмарки не запускались:
+изменены только лицензии, метаданные и документация.
+Следующий пункт — `yinfft-clean-room`; в этой сессии не начат.
 
 ## Открытые вопросы
 
