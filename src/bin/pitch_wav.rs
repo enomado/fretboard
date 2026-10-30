@@ -7,7 +7,7 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !(3..=4).contains(&args.len()) {
         return Err(
-            "usage: pitch_wav <bank|rtswipe|pyin|sieve|comb|yinfft> <mono.wav> <output-dir> [settings.json]"
+            "usage: pitch_wav <bank|rtswipe|pyin|sieve|comb|spectral_yin> <mono.wav> <output-dir> [settings.json]"
                 .into(),
         );
     }

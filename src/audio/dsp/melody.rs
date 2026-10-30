@@ -159,7 +159,7 @@ pub(crate) fn salience_beta(frontend: PitchFrontend) -> f32 {
         // Independent evidence scales; measured by the R4 accuracy/latency sweeps.
         PitchFrontend::Pyin => 1.0,
         PitchFrontend::PeakComb => 20.0,
-        PitchFrontend::YinFft => 20.0,
+        PitchFrontend::SpectralYin => 20.0,
     }
 }
 
@@ -681,7 +681,7 @@ mod beta_sweep {
         for frontend in [
             PitchFrontend::Pyin,
             PitchFrontend::PeakComb,
-            PitchFrontend::YinFft,
+            PitchFrontend::SpectralYin,
         ] {
             let betas = window_betas(frontend);
             for Take {
@@ -741,7 +741,7 @@ mod beta_sweep {
         for frontend in [
             PitchFrontend::Pyin,
             PitchFrontend::PeakComb,
-            PitchFrontend::YinFft,
+            PitchFrontend::SpectralYin,
         ] {
             let hop_ms = frontend.hop_ms().unwrap();
             for sr in [SampleRate(44_100), SampleRate(48_000)] {

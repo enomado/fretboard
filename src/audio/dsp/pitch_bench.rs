@@ -60,11 +60,11 @@ use crate::audio::dsp::sieve::{
     HarmonicSieve,
     ScoringVariant,
 };
-use crate::audio::dsp::swipe::tracked_bins;
-use crate::audio::dsp::yinfft::{
+use crate::audio::dsp::spectral_yin::{
     self,
-    YinFft,
+    SpectralYin,
 };
+use crate::audio::dsp::swipe::tracked_bins;
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::test_rig::Rig;
 use crate::audio::types::{
@@ -620,18 +620,18 @@ fn bench_sieve(audio: &Path, annotation: &Annotation, scorings: &[Scoring], rang
 /// R3: complete windows at exactly R2's phase, with the same audio/noise as all
 /// other internal benchmarks. Optional oracle CSVs are compared by row, never
 /// interpolated; a timestamp mismatch is a different experiment and must fail.
-fn bench_yinfft(audio: &Path, annotation: &Annotation, scorings: &[Scoring]) -> Vec<Tally> {
+fn bench_spectral_yin(audio: &Path, annotation: &Annotation, scorings: &[Scoring]) -> Vec<Tally> {
     let (sample_rate, samples) = corpus_audio(audio);
-    let mut detector = YinFft::new(sample_rate);
-    let hop = sample_rate.samples_in(yinfft::HOP);
+    let mut detector = SpectralYin::new(sample_rate);
+    let hop = sample_rate.samples_in(spectral_yin::HOP);
     let mut tallies = vec![Tally::default(); scorings.len()];
-    let oracle = std::env::var_os("PITCH_BENCH_YINFFT_ORACLE_DIR").map(|directory| {
+    let oracle = std::env::var_os("PITCH_BENCH_SPECTRAL_YIN_ORACLE_DIR").map(|directory| {
         load_annotation(&PathBuf::from(directory).join(audio.with_extension("csv").file_name().unwrap()))
     });
-    let mut comparison = YinFftComparison::default();
+    let mut comparison = SpectralYinComparison::default();
     let mut rows = 0;
-    for start in (0..samples.len().saturating_sub(yinfft::WINDOW_SAMPLES - 1)).step_by(hop) {
-        let end = start + yinfft::WINDOW_SAMPLES;
+    for start in (0..samples.len().saturating_sub(spectral_yin::WINDOW_SAMPLES - 1)).step_by(hop) {
+        let end = start + spectral_yin::WINDOW_SAMPLES;
         // R2 divides integer sample counts in JS f64, then the CSV loader
         // rounds seconds to f32. Casting end first loses a sample past 2^24.
         let seconds = (end as f64 / sample_rate.0 as f64) as f32;
@@ -660,19 +660,19 @@ fn bench_yinfft(audio: &Path, annotation: &Annotation, scorings: &[Scoring]) -> 
             audio.display()
         );
         println!(
-            "YINFFT oracle {}: {comparison:?}",
+            "Spectral YIN vs aubio oracle {}: {comparison:?}",
             audio.file_stem().unwrap().to_str().unwrap()
         );
         // The analytic auditory curve differs from the external oracle's
         // weighting. Report frequency/voicing drift; numerical equivalence is
         // no longer the contract. Frame count and timestamps still must match.
-        // Measured window-level bounds live in yinfft::tests.
+        // Measured window-level bounds live in spectral_yin::tests.
     }
     tallies
 }
 
 #[derive(Default, Debug)]
-struct YinFftComparison {
+struct SpectralYinComparison {
     frames:             usize,
     both_voiced:        usize,
     voicing_mismatches: usize,
@@ -681,7 +681,7 @@ struct YinFftComparison {
     over_one_cent:      usize,
 }
 
-impl YinFftComparison {
+impl SpectralYinComparison {
     fn follow(&mut self, actual: Option<f32>, expected: Option<f32>) {
         self.frames += 1;
         match (actual, expected) {
@@ -1543,12 +1543,12 @@ fn sieve_rpa_on_corpus() {
 }
 
 #[test]
-#[ignore = "needs datasets/MDB-stem-synth; optionally PITCH_BENCH_YINFFT_ORACLE_DIR with R2 CSVs"]
-fn yinfft_rpa_on_corpus() {
+#[ignore = "needs datasets/MDB-stem-synth; optionally PITCH_BENCH_SPECTRAL_YIN_ORACLE_DIR with R2 CSVs"]
+fn spectral_yin_rpa_on_corpus() {
     run_corpus(
-        "Rust YINFFT 2048/~16 ms RPA · MDB-stem-synth",
+        "Rust Spectral YIN 2048/~16 ms RPA · MDB-stem-synth",
         &[0.0, 8.0, 16.0, 24.0, 32.0, 48.0, 64.0, 80.0, 96.0],
-        bench_yinfft,
+        bench_spectral_yin,
     );
 }
 

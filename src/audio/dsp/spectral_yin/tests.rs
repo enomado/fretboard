@@ -31,7 +31,7 @@ fn no_temporal_memory_at_capture_rates() {
     let mut count = 0;
     for rate in [8000, 16000, 44100, 48000, 96000] {
         let sr = SampleRate(rate);
-        let mut detector = YinFft::new(sr);
+        let mut detector = SpectralYin::new(sr);
         for hz in [110.0, 440.0, 1760.0, 2637.0] {
             let samples = tone(sr, hz, 0.6);
             let found = detector.estimate(&samples);
@@ -45,7 +45,7 @@ fn no_temporal_memory_at_capture_rates() {
             }
             assert_eq!(
                 found.map(|found| found.hz),
-                YinFft::new(sr).estimate(&samples).map(|found| found.hz)
+                SpectralYin::new(sr).estimate(&samples).map(|found| found.hz)
             );
             count += 1;
         }
@@ -56,12 +56,12 @@ fn no_temporal_memory_at_capture_rates() {
 #[test]
 fn silence_gate_uses_untapered_window_energy() {
     let sr = SampleRate(44100);
-    let mut detector = YinFft::new(sr);
+    let mut detector = SpectralYin::new(sr);
     assert!(detector.estimate(&vec![0.0; WINDOW_SAMPLES]).is_none());
     assert!(detector.estimate(&tone(sr, 440.0, 0.004)).is_none());
     assert!(detector.estimate(&tone(sr, 440.0, 0.005)).is_some());
     for rate in [8000, 16000, 44100, 48000, 96000] {
-        let mut detector = YinFft::new(SampleRate(rate));
+        let mut detector = SpectralYin::new(SampleRate(rate));
         for dc in [-0.5, 0.5] {
             assert!(
                 detector.estimate(&vec![dc; WINDOW_SAMPLES]).is_none(),
@@ -78,7 +78,7 @@ fn missing_fundamental_and_noise_voicing() {
     for (sample, third) in samples.iter_mut().zip(tone(sr, 1320.0, 0.3)) {
         *sample += third;
     }
-    let mut detector = YinFft::new(sr);
+    let mut detector = SpectralYin::new(sr);
     let found = detector.estimate(&samples).unwrap();
     assert!((1200.0 * (found.hz.0 / 440.0).log2()).abs() < 5.0);
     // Fixed integer noise, independent of a random library or global seed.
@@ -93,7 +93,7 @@ fn missing_fundamental_and_noise_voicing() {
 #[test]
 #[should_panic(expected = "complete window")]
 fn rejects_incomplete_window() {
-    YinFft::new(SampleRate(44100)).estimate(&[0.0; 1024]);
+    SpectralYin::new(SampleRate(44100)).estimate(&[0.0; 1024]);
 }
 
 /// A small checked-in reference, so ordinary tests exercise the numerical
@@ -142,7 +142,7 @@ fn preserved_wasm_windows() {
                 (case.amplitude * value) as f32
             })
             .collect();
-        let actual = YinFft::new(SampleRate(case.rate)).estimate(&samples);
+        let actual = SpectralYin::new(SampleRate(case.rate)).estimate(&samples);
         if actual.is_some() != (case.expected_hz > 0.0) {
             voicing_mismatches += 1;
             println!(
@@ -232,7 +232,7 @@ fn r2_step_oracle() {
                 (t.parse().unwrap(), f.parse().unwrap())
             })
             .collect();
-        let mut detector = YinFft::new(sr);
+        let mut detector = SpectralYin::new(sr);
         let mut actual = Vec::new();
         for (row, start) in (0..=samples.len() - WINDOW_SAMPLES)
             .step_by(sr.samples_in(HOP))

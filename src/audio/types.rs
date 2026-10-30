@@ -483,7 +483,9 @@ pub enum PitchFrontend {
     Sieve,
     Pyin,
     PeakComb,
-    YinFft,
+    /// Spectral YIN; retain the name written by earlier desktop/Android builds.
+    #[serde(alias = "YinFft")]
+    SpectralYin,
 }
 
 impl PitchFrontend {
@@ -493,7 +495,7 @@ impl PitchFrontend {
         Self::Pyin,
         Self::Sieve,
         Self::PeakComb,
-        Self::YinFft,
+        Self::SpectralYin,
     ];
 
     pub fn key(self) -> &'static str {
@@ -503,13 +505,13 @@ impl PitchFrontend {
             Self::Pyin => "pyin",
             Self::Sieve => "sieve",
             Self::PeakComb => "comb",
-            Self::YinFft => "yinfft",
+            Self::SpectralYin => "spectral_yin",
         }
     }
 
     pub fn from_key(key: &str) -> Result<Self, String> {
         Self::ALL.into_iter().find(|f| f.key() == key).ok_or_else(|| {
-            format!("unknown detector {key:?}; expected bank, rtswipe, pyin, sieve, comb or yinfft")
+            format!("unknown detector {key:?}; expected bank, rtswipe, pyin, sieve, comb or spectral_yin")
         })
     }
 
@@ -520,7 +522,7 @@ impl PitchFrontend {
             Self::Pyin => "pYIN",
             Self::Sieve => "Sieve",
             Self::PeakComb => "Peak comb",
-            Self::YinFft => "YINFFT",
+            Self::SpectralYin => "Spectral YIN",
         }
     }
 
@@ -537,7 +539,7 @@ impl PitchFrontend {
             Self::PeakComb => {
                 "Reference · 55–4200 Hz within C1–C8. Fixed 4096-sample window / 8 ms hop. Raw and reference mean available in WAV diagnostics."
             }
-            Self::YinFft => {
+            Self::SpectralYin => {
                 "Experimental · about 43 Hz at 44.1 kHz input to C8. Fixed 2048-sample window / 16 ms hop. Less reliable on clean violin and pure tones."
             }
         }
@@ -548,7 +550,7 @@ impl PitchFrontend {
         match self {
             Self::Pyin => Some(40),
             Self::PeakComb => Some((crate::audio::dsp::peak_comb::HOP_SECONDS * 1000.0).round() as u64),
-            Self::YinFft => Some(crate::audio::dsp::yinfft::HOP.as_millis() as u64),
+            Self::SpectralYin => Some(crate::audio::dsp::spectral_yin::HOP.as_millis() as u64),
             _ => None,
         }
     }
@@ -1082,6 +1084,37 @@ mod tests {
 
         let restored: AnalysisSettings = ron::from_str(&legacy).unwrap();
         assert_eq!(restored.concert_pitch_hz, Hz::A4_STANDARD);
+    }
+
+    #[test]
+    fn legacy_yinfft_settings_load_as_spectral_yin() {
+        // Literal old RON, including a nondefault tuning: migration must retain
+        // the selected detector and the rest of the desktop/Android settings.
+        let legacy = "(window_size:6144,fft_size:16384,min_frequency:16.0,max_frequency:2000.0,\
+             concert_pitch_hz:442.0,spectrum_smoothing:1,note_spread:0.35,spectrum_gamma:0.58,\
+             note_gamma:0.72,resonator:(min_midi:12,max_midi:108,bins:5,alpha:1.0,beta:1.0,\
+             gamma:0.72,history:52,update_ms:16,power:false,reassign:true,frontend:YinFft),\
+             accidental:Sharps)";
+        let loaded: AnalysisSettings = ron::from_str(legacy).unwrap();
+        assert_eq!(loaded.resonator.frontend, PitchFrontend::SpectralYin);
+        assert_eq!(loaded.concert_pitch_hz, Hz(442.0));
+        let saved = ron::to_string(&loaded).unwrap();
+        assert!(saved.contains("frontend:SpectralYin"));
+        assert!(!saved.contains("YinFft"));
+
+        // pitch_wav's JSON settings use the same enum serde contract.
+        let mut json = serde_json::to_value(&loaded).unwrap();
+        json["resonator"]["frontend"] = serde_json::json!("YinFft");
+        let loaded: AnalysisSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.resonator.frontend, PitchFrontend::SpectralYin);
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap()["resonator"]["frontend"],
+            "SpectralYin"
+        );
+        assert_eq!(
+            PitchFrontend::from_key("spectral_yin").unwrap(),
+            PitchFrontend::SpectralYin
+        );
     }
 
     #[test]

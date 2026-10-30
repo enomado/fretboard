@@ -7,11 +7,11 @@ use super::peak_comb::{
     PeakComb,
 };
 use super::pyin::PyinFrontend;
-use super::swipe::SalienceFrame;
-use super::yinfft::{
+use super::spectral_yin::{
     self,
-    YinFft,
+    SpectralYin,
 };
+use super::swipe::SalienceFrame;
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::types::PitchFrontend;
 use crate::core_types::pitch::{
@@ -20,12 +20,12 @@ use crate::core_types::pitch::{
 };
 
 pub(crate) struct WindowFrontend {
-    history:     Vec<f32>,
-    seen:        usize,
-    comb:        PeakComb,
-    yinfft:      YinFft,
-    pyin:        PyinFrontend,
-    sample_rate: SampleRate,
+    history:      Vec<f32>,
+    seen:         usize,
+    comb:         PeakComb,
+    spectral_yin: SpectralYin,
+    pyin:         PyinFrontend,
+    sample_rate:  SampleRate,
 }
 
 pub(crate) struct WindowEvidence {
@@ -40,7 +40,7 @@ impl WindowFrontend {
             history: vec![0.0; crate::audio::core::MAX_WINDOW_SIZE],
             seen: 0,
             comb: PeakComb::new(sample_rate, peak_comb::DEFAULT_GATE_DBFS),
-            yinfft: YinFft::new(sample_rate),
+            spectral_yin: SpectralYin::new(sample_rate),
             pyin: PyinFrontend::new(),
             sample_rate,
         }
@@ -87,11 +87,11 @@ impl WindowFrontend {
                 let raw = raw.map(|f| f.to_midi(reference));
                 (raw.map(point_evidence), raw, smoothed)
             }
-            PitchFrontend::YinFft => {
-                let estimate = (self.seen >= yinfft::WINDOW_SAMPLES)
+            PitchFrontend::SpectralYin => {
+                let estimate = (self.seen >= spectral_yin::WINDOW_SAMPLES)
                     .then(|| {
-                        self.yinfft
-                            .estimate(&self.history[self.history.len() - yinfft::WINDOW_SAMPLES..])
+                        self.spectral_yin
+                            .estimate(&self.history[self.history.len() - spectral_yin::WINDOW_SAMPLES..])
                     })
                     .flatten();
                 let raw = estimate.map(|e| e.hz.to_midi(reference));

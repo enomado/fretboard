@@ -419,7 +419,7 @@ impl ResonatorPipeline {
             PitchFrontend::ResonatorBank => None,
             PitchFrontend::RtSwipe => self.rtswipe.frame(),
             PitchFrontend::Sieve => self.sieve.frame(analysis_settings.concert_pitch_hz),
-            PitchFrontend::Pyin | PitchFrontend::PeakComb | PitchFrontend::YinFft => {
+            PitchFrontend::Pyin | PitchFrontend::PeakComb | PitchFrontend::SpectralYin => {
                 unreachable!("fixed-hop source handled above")
             }
         };
@@ -938,7 +938,7 @@ mod tests {
         for frontend in [
             PitchFrontend::Pyin,
             PitchFrontend::PeakComb,
-            PitchFrontend::YinFft,
+            PitchFrontend::SpectralYin,
         ] {
             let mut outputs = Vec::new();
             for display_ms in [8, 80] {
@@ -967,16 +967,16 @@ mod tests {
     fn window_frontends_publish_the_actual_raw_and_reference_estimates() {
         use crate::audio::dsp::{
             peak_comb,
-            yinfft,
+            spectral_yin,
         };
         for sr in [SampleRate(44_100), SampleRate(48_000)] {
             let tone = violin_tone(440.0, sr, sr.samples_in(Duration::from_millis(400)));
-            for frontend in [PitchFrontend::PeakComb, PitchFrontend::YinFft] {
+            for frontend in [PitchFrontend::PeakComb, PitchFrontend::SpectralYin] {
                 let mut rig = Rig::new(sr);
                 rig.settings.lock().unwrap().resonator.frontend = frontend;
                 rig.feed(&tone, sr);
                 let mut comb = peak_comb::PeakComb::new(sr, peak_comb::DEFAULT_GATE_DBFS);
-                let mut yin = yinfft::YinFft::new(sr);
+                let mut yin = spectral_yin::SpectralYin::new(sr);
                 let mut previous = 0;
                 let mut checked = 0;
                 for frame in rig.melody_since(None) {
@@ -985,8 +985,8 @@ mod tests {
                     previous = end;
                     let expected = match frontend {
                         PitchFrontend::PeakComb if end >= peak_comb::WINDOW => comb.raw_pitch(),
-                        PitchFrontend::YinFft if end >= yinfft::WINDOW_SAMPLES => {
-                            yin.estimate(&tone[end - yinfft::WINDOW_SAMPLES..end])
+                        PitchFrontend::SpectralYin if end >= spectral_yin::WINDOW_SAMPLES => {
+                            yin.estimate(&tone[end - spectral_yin::WINDOW_SAMPLES..end])
                                 .map(|e| e.hz)
                         }
                         _ => None,
@@ -1012,7 +1012,7 @@ mod tests {
             for frontend in [
                 PitchFrontend::Pyin,
                 PitchFrontend::PeakComb,
-                PitchFrontend::YinFft,
+                PitchFrontend::SpectralYin,
             ] {
                 for (from, to) in [(440.0, 493.88), (440.0, 659.25), (440.0, 880.0), (196.0, 293.66)] {
                     let mut raw_times = Vec::new();

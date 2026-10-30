@@ -1,5 +1,10 @@
 //! Spectral YIN, with the fixed 2048-sample analysis window measured in R2.
 //!
+//! References: de Cheveigné and Kawahara (2002), "YIN, a fundamental frequency
+//! estimator for speech and music", https://doi.org/10.1121/1.1458024;
+//! Brossier (2006), "Automatic Annotation of Musical Audio for Interactive
+//! Applications", spectral-domain YIN, https://aubio.org/phd/thesis/brossier06thesis.pdf.
+//!
 //! This is the shared native/web calculation, without a temporal decoder. Callers
 //! supply complete windows, oldest sample first; `None` means unvoiced, not an
 //! unfilled window. Cadence and timestamps belong to the sample-clock driver.
@@ -28,14 +33,14 @@ const TOLERANCE: f32 = 0.85;
 const SILENCE_DBFS: f32 = -50.0;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct YinFftEstimate {
+pub(crate) struct SpectralYinEstimate {
     pub(crate) hz:          Hz,
     /// 1 − CMNDF at the selected lag; a periodicity measure, not a probability.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) periodicity: f32,
 }
 
-pub(crate) struct YinFft {
+pub(crate) struct SpectralYin {
     sample_rate: SampleRate,
     taper:       Vec<f32>,
     weights:     Vec<f32>,
@@ -47,9 +52,9 @@ pub(crate) struct YinFft {
     difference:  Vec<f32>,
 }
 
-impl YinFft {
+impl SpectralYin {
     pub(crate) fn new(sample_rate: SampleRate) -> Self {
-        assert!(sample_rate.0 > 0, "YINFFT needs a positive sample rate");
+        assert!(sample_rate.0 > 0, "Spectral YIN needs a positive sample rate");
         let fft = RealFftPlanner::new().plan_fft_forward(WINDOW_SAMPLES);
         Self {
             sample_rate,
@@ -75,8 +80,12 @@ impl YinFft {
     /// Analyze exactly one full window. No history, padding, HMM or smoothing.
     /// The representable periods are 1..=N/2 samples; no instrument band is
     /// imposed here.
-    pub(crate) fn estimate(&mut self, window: &[f32]) -> Option<YinFftEstimate> {
-        assert_eq!(window.len(), WINDOW_SAMPLES, "YINFFT expects a complete window");
+    pub(crate) fn estimate(&mut self, window: &[f32]) -> Option<SpectralYinEstimate> {
+        assert_eq!(
+            window.len(),
+            WINDOW_SAMPLES,
+            "Spectral YIN expects a complete window"
+        );
         let energy = window.iter().map(|x| x * x).sum::<f32>() / WINDOW_SAMPLES as f32;
         if 10.0 * energy.log10() < SILENCE_DBFS {
             return None;
@@ -141,7 +150,7 @@ impl YinFft {
         }
         let period = parabolic_tau(&self.difference, best);
         (period > 0.0 && period.is_finite()).then(|| {
-            YinFftEstimate {
+            SpectralYinEstimate {
                 hz:          Hz(self.sample_rate.hz() / period),
                 periodicity: 1.0 - self.difference[best],
             }

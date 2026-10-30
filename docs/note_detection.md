@@ -222,11 +222,11 @@ snapshot cannot restore the previous method's notes.
 
 The new window sources use fixed **sample-clock hops**, independent of the display
 slider: pYIN 40 ms / the configured analysis window (6144 by default), peak comb
-8 ms / 4096 samples, YINFFT 16 ms / 2048 samples. Each gets a complete window after
+8 ms / 4096 samples, Spectral YIN 16 ms / 2048 samples. Each gets a complete window after
 selection. pYIN supplies its **hypothesis probabilities**, including unvoiced mass,
 directly to the shared `SalienceDecoder`/`PitchTrellis`; its already-decoded tuner
 output is never decoded again and cannot serve as its own octave anchor. The
-existing repair layer remains on the other paths. Comb and YINFFT each supply one
+existing repair layer remains on the other paths. Comb and Spectral YIN each supply one
 raw hypothesis as a 20-cent Gaussian on a 10-cent grid, with the measured fine pitch
 resolved only within 40 cents of that hypothesis. This representation adds no
 invented octave alternatives. Their emission scales and the pYIN temperature are

@@ -35,4 +35,4 @@ pub(crate) mod spectrum;
 pub(crate) mod swipe;
 pub(crate) mod trellis;
 // Spectral YIN's shared native/web calculation, selected through window_frontend.
-pub(crate) mod yinfft;
+pub(crate) mod spectral_yin;

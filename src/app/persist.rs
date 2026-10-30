@@ -125,7 +125,10 @@ impl App {
 mod tests {
     use super::PersistentState;
     use crate::app::workspace::default_workspace_tree;
-    use crate::audio::types::AnalysisSettings;
+    use crate::audio::types::{
+        AnalysisSettings,
+        PitchFrontend,
+    };
     use crate::core_types::note::Note;
     use crate::core_types::pitch::PNote;
     use crate::core_types::scale_detect::ensemble::ScaleFinderConfig;
@@ -135,6 +138,8 @@ mod tests {
     // loses its serde derive this fails to compile or to deserialize.
     #[test]
     fn persistent_state_round_trips_through_ron() {
+        let mut settings = AnalysisSettings::default();
+        settings.resonator.frontend = PitchFrontend::SpectralYin;
         let state = PersistentState {
             tuning_kind:       super::TuningKind::MinorThirds,
             scale_kind:        super::ScaleKind::Dorian,
@@ -142,7 +147,7 @@ mod tests {
             live_chart:        super::LiveChartKind::Fft,
             test_note_midi:    PNote::new(37).unwrap(),
             scale_finder:      ScaleFinderConfig::default(),
-            analysis_settings: AnalysisSettings::default(),
+            analysis_settings: settings,
             input_gain:        1.5,
             monitor_enabled:   true,
             monitor_gain:      0.25,
@@ -154,6 +159,20 @@ mod tests {
 
         let ron = ron::ser::to_string(&state).unwrap();
         let back: PersistentState = ron::from_str(&ron).unwrap();
+
+        // eframe uses this same RON snapshot on desktop and Android. An old
+        // detector name must not discard the entire saved state on load.
+        assert!(ron.contains("frontend:SpectralYin"));
+        let legacy = ron.replace("frontend:SpectralYin", "frontend:YinFft");
+        let migrated: PersistentState = ron::from_str(&legacy).unwrap();
+        assert_eq!(
+            migrated.analysis_settings.resonator.frontend,
+            PitchFrontend::SpectralYin
+        );
+        assert_eq!(migrated.input_gain, state.input_gain);
+        assert_eq!(migrated.root_note, state.root_note);
+        assert!(migrated.mobile_panel == super::WorkspaceTab::PitchRoll);
+        assert!(migrated.workspace_tree == state.workspace_tree);
 
         assert_eq!(back.test_note_midi, PNote::new(37).unwrap());
         // Legacy usize RON is an unadorned integer. Keep reading that shape while

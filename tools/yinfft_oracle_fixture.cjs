@@ -1,6 +1,6 @@
 // Capture a compact, reproducible oracle for the Rust calculation, using R2's
 // preserved WASM. No corpus or WAVs needed; the same signal recipe lives in
-// yinfft/tests.rs. Regenerate only when intentionally changing the reference.
+// spectral_yin/tests.rs. Regenerate only when intentionally changing the reference.
 // node tools/yinfft_oracle_fixture.cjs AUBIO_JS AUBIO_WASM OUTPUT_JSON
 const fs = require('fs');
 const path = require('path');
