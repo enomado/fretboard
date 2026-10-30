@@ -1,0 +1,27 @@
+# Run from the repository root; no target filter means every target is checked.
+# The independent Android probe uses this same policy (see the license plan).
+[graph]
+all-features = true
+
+[licenses]
+include-dev = true
+include-build = true
+confidence-threshold = 0.95
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "NCSA",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+# epaint ships fonts under their own licenses; these permissions apply to fonts,
+# not to fretboard's code. Keep the exception limited to the audited version.
+[[licenses.exceptions]]
+name = "epaint_default_fonts"
+version = "=0.37.0"
+allow = ["MIT", "Apache-2.0", "OFL-1.1", "Ubuntu-font-1.0"]

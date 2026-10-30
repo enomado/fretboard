@@ -36,3 +36,12 @@ The debug APK is written to `target/debug/apk/fretboard.apk`.
 
 Licensed under either the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+The bundled `assets/fonts/NotoMusic-Regular.ttf` is Copyright 2022 The Noto
+Project Authors and is distributed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).
+Dependencies retain their own licenses. Check both Rust dependency graphs with:
+
+```sh
+cargo deny --locked check licenses
+cargo deny --locked --manifest-path probes/lifecycle_probe/Cargo.toml check licenses
+```

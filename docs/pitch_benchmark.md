@@ -52,6 +52,11 @@ tar xzf MDB-stem-synth.tar.gz
 ~1.85 GB compressed, ~5 GB unpacked. `datasets/` is git-ignored — this is third-party
 audio fetched on demand, never committed.
 
+The corpus and its annotations are [CC BY-NC 4.0](https://zenodo.org/records/1481172).
+They retain those terms when downloaded; the project's MIT/Apache licenses do not
+relicense the corpus. External reference licenses are recorded in the
+[license audit](PLAN_license_permissive_2026-10-30.md#свип-2026-10-30).
+
 Layout: `audio_stems/<track>.RESYN.wav` ↔ `annotation_stems/<track>.RESYN.csv`, the CSV
 being `time,frequency` with **frequency 0 meaning unvoiced**.
 
