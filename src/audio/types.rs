@@ -107,7 +107,7 @@ pub struct MelodyFrame {
     /// Selected source and its unsmoothed frame estimate, before the shared decoder.
     pub frontend:        PitchFrontend,
     pub raw_pitch:       Option<Midi>,
-    /// Peak comb's reference six-frame mean, never fed back into the melody decoder.
+    /// Reserved diagnostic output, now always `None`; retained for the wire/CSV format.
     pub reference_pitch: Option<Midi>,
     /// The absolute input level the engine gated **this** frame on. Carried rather
     /// than read live so a panel fades a point by the level of the moment it is
@@ -476,25 +476,25 @@ pub struct AnalysisSettings {
 pub enum PitchFrontend {
     /// The resonator bank (`dsp::resonator`). The shipped detector, and the default.
     #[default]
+    // Explicit migration of the removed detector's saved selection to the default.
+    #[serde(alias = "PeakComb")]
     ResonatorBank,
     /// SWIPE′ over windowed FFTs (`dsp::rtswipe`).
     RtSwipe,
     /// Experimental harmonic sieve on C2..C8; shares the melody trellis.
     Sieve,
     Pyin,
-    PeakComb,
     /// Spectral YIN; retain the name written by earlier desktop/Android builds.
     #[serde(alias = "YinFft")]
     SpectralYin,
 }
 
 impl PitchFrontend {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::ResonatorBank,
         Self::RtSwipe,
         Self::Pyin,
         Self::Sieve,
-        Self::PeakComb,
         Self::SpectralYin,
     ];
 
@@ -504,14 +504,13 @@ impl PitchFrontend {
             Self::RtSwipe => "rtswipe",
             Self::Pyin => "pyin",
             Self::Sieve => "sieve",
-            Self::PeakComb => "comb",
             Self::SpectralYin => "spectral_yin",
         }
     }
 
     pub fn from_key(key: &str) -> Result<Self, String> {
         Self::ALL.into_iter().find(|f| f.key() == key).ok_or_else(|| {
-            format!("unknown detector {key:?}; expected bank, rtswipe, pyin, sieve, comb or spectral_yin")
+            format!("unknown detector {key:?}; expected bank, rtswipe, pyin, sieve or spectral_yin")
         })
     }
 
@@ -521,7 +520,6 @@ impl PitchFrontend {
             Self::RtSwipe => "RT-SWIPE",
             Self::Pyin => "pYIN",
             Self::Sieve => "Sieve",
-            Self::PeakComb => "Peak comb",
             Self::SpectralYin => "Spectral YIN",
         }
     }
@@ -536,9 +534,6 @@ impl PitchFrontend {
             Self::Sieve => {
                 "Experimental · C2–C8. Accurate on clean input; sensitive to noise and slower note changes."
             }
-            Self::PeakComb => {
-                "Reference · 55–4200 Hz within C1–C8. Fixed 4096-sample window / 8 ms hop. Raw and reference mean available in WAV diagnostics."
-            }
             Self::SpectralYin => {
                 "Experimental · about 43 Hz at 44.1 kHz input to C8. Fixed 2048-sample window / 16 ms hop. Less reliable on clean violin and pure tones."
             }
@@ -549,7 +544,6 @@ impl PitchFrontend {
     pub(crate) fn hop_ms(self) -> Option<u64> {
         match self {
             Self::Pyin => Some(40),
-            Self::PeakComb => Some((crate::audio::dsp::peak_comb::HOP_SECONDS * 1000.0).round() as u64),
             Self::SpectralYin => Some(crate::audio::dsp::spectral_yin::HOP.as_millis() as u64),
             _ => None,
         }
@@ -1115,6 +1109,33 @@ mod tests {
             PitchFrontend::from_key("spectral_yin").unwrap(),
             PitchFrontend::SpectralYin
         );
+    }
+
+    #[test]
+    fn removed_detector_settings_migrate_to_default() {
+        // Literal old settings: loading must keep nondefault preferences too.
+        let legacy = "(window_size:6144,fft_size:16384,min_frequency:16.0,max_frequency:2000.0,\
+             concert_pitch_hz:442.0,spectrum_smoothing:1,note_spread:0.35,spectrum_gamma:0.58,\
+             note_gamma:0.72,resonator:(min_midi:12,max_midi:108,bins:5,alpha:1.0,beta:1.0,\
+             gamma:0.72,history:52,update_ms:80,power:false,reassign:true,frontend:PeakComb),\
+             accidental:Sharps)";
+        let loaded: AnalysisSettings = ron::from_str(legacy).unwrap();
+        assert_eq!(loaded.resonator.frontend, PitchFrontend::default());
+        assert_eq!(loaded.concert_pitch_hz, Hz(442.0));
+        assert_eq!(loaded.resonator.update_ms, 80);
+        let saved = ron::to_string(&loaded).unwrap();
+        assert!(saved.contains("frontend:ResonatorBank"));
+        assert!(!saved.contains("PeakComb"));
+
+        let mut json = serde_json::to_value(&loaded).unwrap();
+        json["resonator"]["frontend"] = serde_json::json!("PeakComb");
+        let loaded: AnalysisSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.resonator.frontend, PitchFrontend::default());
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap()["resonator"]["frontend"],
+            "ResonatorBank"
+        );
+        assert!(PitchFrontend::from_key("comb").is_err());
     }
 
     #[test]

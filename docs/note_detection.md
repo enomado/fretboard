@@ -210,33 +210,33 @@ for both β sweeps and the range/window limitations. An absent frame from a
 selected FFT frontend now remains absent; it cannot fall back to the bank at
 another frontend's emission scale.
 
-R4 extends the existing **Detector** choice to all six methods, persisted in the
+The **Detector** choice offers five methods, persisted in the
 same `ResonatorSettings::frontend` field (old settings still default to the bank).
 The flowchart above describes the default path. The selected source determines
 `MelodyFrame::pitch` on capture and WAV replay; tuner `frequency_hz` remains the
-independent slow pYIN output. Every frame also carries its `frontend`, `raw_pitch`
-and, for peak comb, `reference_pitch` for diagnostics. Panels draw the finished
+independent slow pYIN output. Every frame also carries its `frontend` and `raw_pitch`
+for diagnostics. Panels draw the finished
 line. A method change clears the decoder, segmenter and history; delivery sequence
 numbers keep increasing. Web snapshots identify the source so an in-flight old
 snapshot cannot restore the previous method's notes.
 
 The new window sources use fixed **sample-clock hops**, independent of the display
-slider: pYIN 40 ms / the configured analysis window (6144 by default), peak comb
-8 ms / 4096 samples, Spectral YIN 16 ms / 2048 samples. Each gets a complete window after
+slider: pYIN 40 ms / the configured analysis window (6144 by default),
+Spectral YIN 16 ms / 2048 samples. Each gets a complete window after
 selection. pYIN supplies its **hypothesis probabilities**, including unvoiced mass,
 directly to the shared `SalienceDecoder`/`PitchTrellis`; its already-decoded tuner
 output is never decoded again and cannot serve as its own octave anchor. The
-existing repair layer remains on the other paths. Comb and Spectral YIN each supply one
+existing repair layer remains on the other paths. Spectral YIN supplies one
 raw hypothesis as a 20-cent Gaussian on a 10-cent grid, with the measured fine pitch
 resolved only within 40 cents of that hypothesis. This representation adds no
-invented octave alternatives. Their emission scales and the pYIN temperature are
+invented octave alternatives. Its emission scale and the pYIN temperature are
 measured by the R4 accuracy and latency sweeps in `pitch_benchmark.md`.
 
-The comb's original jump rejection and six-frame mean advance exactly once per
-8 ms frame into `reference_pitch`; that value never enters the melody trellis.
-This is a comparison output, independent of the H7 display-smoothing question.
-`pitch_wav` runs the same two pipelines offline, writing raw/line/reference CSVs
+`pitch_wav` runs the same two pipelines offline, writing raw/line CSVs
 and the full settings; see `pitch_benchmark.md` for the command and format.
+The diagnostic wire field `reference_pitch` and CSV column `reference_frequency`
+are retained for compatibility and always empty/zero. H7 display smoothing remains
+a separate question.
 
 Runs at **plane B's cadence** and is the **only** place the melody line's octave is
 decided. Two stages, and only the first has a model of time:

@@ -174,6 +174,20 @@ mod tests {
         assert!(migrated.mobile_panel == super::WorkspaceTab::PitchRoll);
         assert!(migrated.workspace_tree == state.workspace_tree);
 
+        let legacy = ron.replace("frontend:SpectralYin", "frontend:PeakComb");
+        let migrated: PersistentState = ron::from_str(&legacy).unwrap();
+        assert_eq!(
+            migrated.analysis_settings.resonator.frontend,
+            PitchFrontend::default()
+        );
+        assert_eq!(migrated.input_gain, state.input_gain);
+        assert_eq!(migrated.root_note, state.root_note);
+        assert!(migrated.mobile_panel == super::WorkspaceTab::PitchRoll);
+        assert!(migrated.workspace_tree == state.workspace_tree);
+        let saved = ron::ser::to_string(&migrated).unwrap();
+        assert!(saved.contains("frontend:ResonatorBank"));
+        assert!(!saved.contains("PeakComb"));
+
         assert_eq!(back.test_note_midi, PNote::new(37).unwrap());
         // Legacy usize RON is an unadorned integer. Keep reading that shape while
         // rejecting both invalid MIDI and values that used to wrap through `as u8`.

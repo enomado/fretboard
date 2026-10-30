@@ -2,10 +2,6 @@
 //! these frontends at their fixed sample hops; the display cadence cannot alter them.
 
 use super::analysis_math::slide_in;
-use super::peak_comb::{
-    self,
-    PeakComb,
-};
 use super::pyin::PyinFrontend;
 use super::spectral_yin::{
     self,
@@ -22,16 +18,14 @@ use crate::core_types::pitch::{
 pub(crate) struct WindowFrontend {
     history:      Vec<f32>,
     seen:         usize,
-    comb:         PeakComb,
     spectral_yin: SpectralYin,
     pyin:         PyinFrontend,
     sample_rate:  SampleRate,
 }
 
 pub(crate) struct WindowEvidence {
-    pub(crate) frame:     Option<SalienceFrame>,
-    pub(crate) raw:       Option<Midi>,
-    pub(crate) reference: Option<Midi>,
+    pub(crate) frame: Option<SalienceFrame>,
+    pub(crate) raw:   Option<Midi>,
 }
 
 impl WindowFrontend {
@@ -39,7 +33,6 @@ impl WindowFrontend {
         Self {
             history: vec![0.0; crate::audio::core::MAX_WINDOW_SIZE],
             seen: 0,
-            comb: PeakComb::new(sample_rate, peak_comb::DEFAULT_GATE_DBFS),
             spectral_yin: SpectralYin::new(sample_rate),
             pyin: PyinFrontend::new(),
             sample_rate,
@@ -49,7 +42,6 @@ impl WindowFrontend {
     pub(crate) fn process_samples(&mut self, samples: &[f32]) {
         slide_in(&mut self.history, samples);
         self.seen = (self.seen + samples.len()).min(self.history.len());
-        self.comb.process_samples(samples);
     }
 
     pub(crate) fn frame(
@@ -58,7 +50,7 @@ impl WindowFrontend {
         window_size: usize,
         reference: Hz,
     ) -> WindowEvidence {
-        let (frame, raw, smoothed) = match frontend {
+        let (frame, raw) = match frontend {
             PitchFrontend::Pyin => {
                 let frame = (self.seen >= window_size)
                     .then(|| {
@@ -73,19 +65,7 @@ impl WindowFrontend {
                     .as_ref()
                     .and_then(SalienceFrame::argmax)
                     .map(|(m, _)| Midi(m));
-                (frame, raw, None)
-            }
-            PitchFrontend::PeakComb => {
-                let raw = (self.seen >= peak_comb::WINDOW)
-                    .then(|| self.comb.raw_pitch())
-                    .flatten();
-                // Exactly one reference smoothing step per 8 ms, including unvoiced frames.
-                let smoothed = self
-                    .comb
-                    .smooth_pitch(raw)
-                    .map(|m| Midi(m.0 + 12.0 * (440.0 / reference.0).log2()));
-                let raw = raw.map(|f| f.to_midi(reference));
-                (raw.map(point_evidence), raw, smoothed)
+                (frame, raw)
             }
             PitchFrontend::SpectralYin => {
                 let estimate = (self.seen >= spectral_yin::WINDOW_SAMPLES)
@@ -95,15 +75,11 @@ impl WindowFrontend {
                     })
                     .flatten();
                 let raw = estimate.map(|e| e.hz.to_midi(reference));
-                (raw.map(point_evidence), raw, None)
+                (raw.map(point_evidence), raw)
             }
             _ => unreachable!("only window frontends have a fixed-hop evidence source"),
         };
-        WindowEvidence {
-            frame,
-            raw,
-            reference: smoothed,
-        }
+        WindowEvidence { frame, raw }
     }
 }
 

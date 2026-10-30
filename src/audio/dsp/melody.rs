@@ -158,7 +158,6 @@ pub(crate) fn salience_beta(frontend: PitchFrontend) -> f32 {
         PitchFrontend::Sieve => SALIENCE_BETA_SIEVE,
         // Independent evidence scales; measured by the R4 accuracy/latency sweeps.
         PitchFrontend::Pyin => 1.0,
-        PitchFrontend::PeakComb => 20.0,
         PitchFrontend::SpectralYin => 20.0,
     }
 }
@@ -678,11 +677,7 @@ mod beta_sweep {
     #[ignore = "measurement on the five real violin WAVs"]
     fn window_beta_accuracy_sweep() {
         use crate::audio::dsp::window_frontend::WindowFrontend;
-        for frontend in [
-            PitchFrontend::Pyin,
-            PitchFrontend::PeakComb,
-            PitchFrontend::SpectralYin,
-        ] {
+        for frontend in [PitchFrontend::Pyin, PitchFrontend::SpectralYin] {
             let betas = window_betas(frontend);
             for Take {
                 name,
@@ -738,11 +733,7 @@ mod beta_sweep {
     #[ignore = "R4 emission latency sweep, both device rates and all hop phases"]
     fn window_beta_latency_sweep() {
         use crate::audio::dsp::window_frontend::WindowFrontend;
-        for frontend in [
-            PitchFrontend::Pyin,
-            PitchFrontend::PeakComb,
-            PitchFrontend::SpectralYin,
-        ] {
+        for frontend in [PitchFrontend::Pyin, PitchFrontend::SpectralYin] {
             let hop_ms = frontend.hop_ms().unwrap();
             for sr in [SampleRate(44_100), SampleRate(48_000)] {
                 let hop = sr.samples_in(std::time::Duration::from_millis(hop_ms));

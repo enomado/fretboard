@@ -9,9 +9,6 @@ pub(crate) mod analysis_math;
 pub(crate) mod melody;
 pub(crate) mod octave_gate;
 pub(crate) mod onset;
-// A simple FFT peak comb kept as a selectable yardstick. Its reference mean stays
-// separate from the melody decoder. Plain comment for the same reason as `rtswipe`'s.
-pub(crate) mod peak_comb;
 pub(crate) mod window_frontend;
 pub(crate) mod pitch;
 /// RPA of the shipped scorer against a corpus with a perfect f0 annotation — the

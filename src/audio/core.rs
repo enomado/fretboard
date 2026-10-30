@@ -387,7 +387,6 @@ impl ResonatorPipeline {
                         frontend,
                         gamma: analysis_settings.resonator.gamma,
                         raw: evidence.raw,
-                        reference: evidence.reference,
                     },
                     analysis_settings.resonator.history,
                     f32::from_bits(input_level.load(Ordering::Relaxed)),
@@ -419,7 +418,7 @@ impl ResonatorPipeline {
             PitchFrontend::ResonatorBank => None,
             PitchFrontend::RtSwipe => self.rtswipe.frame(),
             PitchFrontend::Sieve => self.sieve.frame(analysis_settings.concert_pitch_hz),
-            PitchFrontend::Pyin | PitchFrontend::PeakComb | PitchFrontend::SpectralYin => {
+            PitchFrontend::Pyin | PitchFrontend::SpectralYin => {
                 unreachable!("fixed-hop source handled above")
             }
         };
@@ -436,7 +435,6 @@ impl ResonatorPipeline {
                 frontend,
                 gamma: analysis_settings.resonator.gamma,
                 raw: None,
-                reference: None,
             },
             analysis_settings.resonator.history,
             level,
@@ -742,15 +740,14 @@ fn publish_analysis_reading(shared: &Arc<Mutex<SharedState>>, frame: AnalysisFra
 struct FrontendFrame {
     /// The alternative frontend's frame. `None` means it found no evidence; it never
     /// authorizes substituting another detector's curve at this frontend's β.
-    source:    Option<SalienceFrame>,
+    source:   Option<SalienceFrame>,
     /// Which detector `source` is — it selects the β (`melody::salience_beta`), not inferable
     /// from the frame, because the two frontends' curves are on different scales (see
     /// `dsp::rtswipe`).
-    frontend:  PitchFrontend,
+    frontend: PitchFrontend,
     /// Display contrast for the salience layer, the same knob the spectrum column gets.
-    gamma:     f32,
-    raw:       Option<Midi>,
-    reference: Option<Midi>,
+    gamma:    f32,
+    raw:      Option<Midi>,
 }
 
 fn publish_resonator_snapshot(
@@ -766,7 +763,6 @@ fn publish_resonator_snapshot(
         frontend,
         gamma,
         raw,
-        reference,
     } = front;
     let mut state = shared.lock().unwrap();
     state.resonator_spectrum = snapshot.spectrum;
@@ -840,7 +836,7 @@ fn publish_resonator_snapshot(
         pitch: melody_pitch.map(|(midi, _)| Midi(midi)),
         frontend,
         raw_pitch,
-        reference_pitch: reference,
+        reference_pitch: None,
         level,
         heat: resonator_spectrum.clone(),
         // The scorer's own view of this same column, for the roll's debug layer. Taken
@@ -901,7 +897,7 @@ mod tests {
         let mut cursor = None;
         for frontend in PitchFrontend::ALL
             .into_iter()
-            .chain([PitchFrontend::PeakComb, PitchFrontend::ResonatorBank])
+            .chain([PitchFrontend::Pyin, PitchFrontend::ResonatorBank])
         {
             rig.settings.lock().unwrap().resonator.frontend = frontend;
             rig.feed(&tone, sr);
@@ -935,11 +931,7 @@ mod tests {
     fn fixed_hop_frontends_keep_the_same_frames_across_display_cadences() {
         let sr = SampleRate(44_100);
         let tone = violin_tone(440.0, sr, 22_050);
-        for frontend in [
-            PitchFrontend::Pyin,
-            PitchFrontend::PeakComb,
-            PitchFrontend::SpectralYin,
-        ] {
+        for frontend in [PitchFrontend::Pyin, PitchFrontend::SpectralYin] {
             let mut outputs = Vec::new();
             for display_ms in [8, 80] {
                 let mut rig = Rig::new(sr);
@@ -964,44 +956,26 @@ mod tests {
     /// A numeric wiring oracle: every published raw FFT estimate must be the
     /// corresponding standalone detector's exact window, not the bank with a label.
     #[test]
-    fn window_frontends_publish_the_actual_raw_and_reference_estimates() {
-        use crate::audio::dsp::{
-            peak_comb,
-            spectral_yin,
-        };
+    fn spectral_yin_publishes_the_actual_raw_estimates() {
+        use crate::audio::dsp::spectral_yin;
         for sr in [SampleRate(44_100), SampleRate(48_000)] {
             let tone = violin_tone(440.0, sr, sr.samples_in(Duration::from_millis(400)));
-            for frontend in [PitchFrontend::PeakComb, PitchFrontend::SpectralYin] {
-                let mut rig = Rig::new(sr);
-                rig.settings.lock().unwrap().resonator.frontend = frontend;
-                rig.feed(&tone, sr);
-                let mut comb = peak_comb::PeakComb::new(sr, peak_comb::DEFAULT_GATE_DBFS);
-                let mut yin = spectral_yin::SpectralYin::new(sr);
-                let mut previous = 0;
-                let mut checked = 0;
-                for frame in rig.melody_since(None) {
-                    let end = (frame.t * sr.hz() as f64).round() as usize;
-                    comb.process_samples(&tone[previous..end]);
-                    previous = end;
-                    let expected = match frontend {
-                        PitchFrontend::PeakComb if end >= peak_comb::WINDOW => comb.raw_pitch(),
-                        PitchFrontend::SpectralYin if end >= spectral_yin::WINDOW_SAMPLES => {
-                            yin.estimate(&tone[end - spectral_yin::WINDOW_SAMPLES..end])
-                                .map(|e| e.hz)
-                        }
-                        _ => None,
-                    };
-                    assert_eq!(frame.raw_pitch, expected.map(|f| f.to_midi(Hz::A4_STANDARD)));
-                    if frontend == PitchFrontend::PeakComb {
-                        assert_eq!(frame.reference_pitch, comb.smooth_pitch(expected));
-                    }
-                    checked += usize::from(expected.is_some());
-                }
-                assert!(
-                    checked >= 10,
-                    "{frontend:?} sr={sr:?}: {checked} voiced oracle frames"
-                );
+            let mut rig = Rig::new(sr);
+            rig.settings.lock().unwrap().resonator.frontend = PitchFrontend::SpectralYin;
+            rig.feed(&tone, sr);
+            let mut yin = spectral_yin::SpectralYin::new(sr);
+            let mut checked = 0;
+            for frame in rig.melody_since(None) {
+                let end = (frame.t * sr.hz() as f64).round() as usize;
+                let expected = (end >= spectral_yin::WINDOW_SAMPLES)
+                    .then(|| yin.estimate(&tone[end - spectral_yin::WINDOW_SAMPLES..end]))
+                    .flatten()
+                    .map(|e| e.hz);
+                assert_eq!(frame.raw_pitch, expected.map(|f| f.to_midi(Hz::A4_STANDARD)));
+                assert_eq!(frame.reference_pitch, None);
+                checked += usize::from(expected.is_some());
             }
+            assert!(checked >= 10, "sr={sr:?}: {checked} voiced oracle frames");
         }
     }
 
@@ -1009,15 +983,10 @@ mod tests {
     #[ignore = "R4 end-to-end latency measurement for the new selectable methods"]
     fn window_engine_latency_probe() {
         for sr in [SampleRate(44_100), SampleRate(48_000)] {
-            for frontend in [
-                PitchFrontend::Pyin,
-                PitchFrontend::PeakComb,
-                PitchFrontend::SpectralYin,
-            ] {
+            for frontend in [PitchFrontend::Pyin, PitchFrontend::SpectralYin] {
                 for (from, to) in [(440.0, 493.88), (440.0, 659.25), (440.0, 880.0), (196.0, 293.66)] {
                     let mut raw_times = Vec::new();
                     let mut line_times = Vec::new();
-                    let mut reference_times = Vec::new();
                     for phase in [0, frontend.hop_ms().unwrap() - 1] {
                         let hold = sr.samples_in(Duration::from_millis(600 + phase));
                         let mut signal = violin_tone(from, sr, hold);
@@ -1036,7 +1005,6 @@ mod tests {
                         };
                         raw_times.push(first(|f| f.raw_pitch));
                         line_times.push(first(|f| f.pitch));
-                        reference_times.push(first(|f| f.reference_pitch));
                     }
                     assert!(
                         line_times.iter().all(|ms| ms.is_finite()),
@@ -1050,11 +1018,10 @@ mod tests {
                         )
                     };
                     println!(
-                        "{frontend:?} sr={} {from:.0}->{to:.0} raw={} line={} reference={}",
+                        "{frontend:?} sr={} {from:.0}->{to:.0} raw={} line={}",
                         sr.0,
                         range(&raw_times),
-                        range(&line_times),
-                        range(&reference_times)
+                        range(&line_times)
                     );
                 }
             }
@@ -1287,7 +1254,6 @@ mod tests {
                     frontend,
                     gamma: 0.72,
                     raw: None,
-                    reference: None,
                 },
                 52,
                 1.0,
