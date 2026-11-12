@@ -66,6 +66,7 @@ use super::swipe::{
     SalienceFrame,
     SwipeKernel,
     spectrum_norm,
+    sqrt_warp_into,
     tracked_bins,
 };
 use crate::audio::sample_rate::SampleRate;
@@ -490,14 +491,6 @@ fn fill_column(
         *mag = bin.norm();
     }
     resample_to_log_grid(spectrum, sample_rate.hz() / window.size as f32, reference_hz, out);
-}
-
-/// √-warp `src` into `dst` (both [`SPIRAL_BIN_COUNT`] long) — the in-place form of
-/// `swipe::sqrt_warp`, so a frame reuses `dst` instead of allocating.
-fn sqrt_warp_into(src: &[f32], dst: &mut [f32]) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        *d = s.max(0.0).sqrt();
-    }
 }
 
 /// Read a linear-frequency `spectrum` (`|X|`, bins `hz_per_bin` apart) at every bin of the

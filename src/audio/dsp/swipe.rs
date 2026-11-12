@@ -610,7 +610,28 @@ pub(crate) fn tracked_bins(
 /// contribution to the inner product proportional to its amplitude rather than to its
 /// square.
 pub(crate) fn sqrt_warp(magnitudes: &[f32]) -> Vec<f32> {
-    magnitudes.iter().map(|m| m.max(0.0).sqrt()).collect()
+    let mut warped = vec![0.0; magnitudes.len()];
+    sqrt_warp_into(magnitudes, &mut warped);
+    warped
+}
+
+/// [`sqrt_warp`] into a caller-owned buffer of the same length — RT-SWIPE warps every rung
+/// every frame and reuses its scratch instead of allocating.
+///
+/// Precondition: every magnitude is `>= 0` (and so not NaN). Every source is by construction —
+/// `|X|` of an FFT bin, a bank magnitude or power, and their linear interpolations/splats with
+/// non-negative weights. The warp used to be `m.max(0.0).sqrt()`: a clamp no valid input ever
+/// reaches, which would only have turned a NaN from a broken source into a silent zero bin.
+pub(crate) fn sqrt_warp_into(magnitudes: &[f32], warped: &mut [f32]) {
+    assert_eq!(
+        magnitudes.len(),
+        warped.len(),
+        "sqrt_warp_into: buffer of another length"
+    );
+    for (out, &magnitude) in warped.iter_mut().zip(magnitudes) {
+        assert!(magnitude >= 0.0, "SWIPE warps magnitudes, got {magnitude}");
+        *out = magnitude.sqrt();
+    }
 }
 
 /// `‖√|X|‖₂` — the per-frame constant that turns [`SwipeKernel::salience`] into a true

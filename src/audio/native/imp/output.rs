@@ -119,25 +119,38 @@ pub(super) fn build_monitor_output(
     Ok((stream, SampleRate(actual_rate)))
 }
 
+/// Частота, на которой синтезируем, если устройство её поддерживает.
+const SYNTH_OUTPUT_RATE: u32 = 48_000;
+
+/// Дефолтный выход для звука, который мы синтезируем сами (дрон, тест-нота): первый f32-конфиг,
+/// [`SYNTH_OUTPUT_RATE`] или ближайшая поддерживаемая частота, низколатентный буфер.
+///
+/// В отличие от монитора ([`build_monitor_output`]), синтезу всё равно, на какой частоте
+/// играть, — он считает от `config.sample_rate`, — поэтому подгонки под вход тут нет.
+/// `purpose` — для текста ошибки в статусе.
+pub(super) fn synth_output(purpose: &str) -> Result<(cpal::Device, cpal::StreamConfig), String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| format!("No output device for {purpose}"))?;
+    let output_config = device
+        .supported_output_configs()
+        .map_err(|e| format!("Output configs error ({purpose}): {e}"))?
+        .find(|config| config.sample_format() == cpal::SampleFormat::F32)
+        .ok_or_else(|| format!("No f32 output config for {purpose}"))?;
+    let output_rate =
+        SYNTH_OUTPUT_RATE.clamp(output_config.min_sample_rate(), output_config.max_sample_rate());
+    let mut config = output_config.with_sample_rate(output_rate).config();
+    config.buffer_size = preferred_low_latency_buffer(output_config.buffer_size());
+    Ok((device, config))
+}
+
 pub(super) fn play_test_note_thread(
     midi: PNote,
     shared: Arc<Mutex<SharedState>>,
     settings: Arc<Mutex<AnalysisSettings>>,
     input_level: Arc<AtomicU32>,
 ) -> Result<(), String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "No output device".to_owned())?;
-    let mut supported = device
-        .supported_output_configs()
-        .map_err(|e| format!("Output configs error: {e}"))?;
-    let output_config = supported
-        .find(|config| config.sample_format() == cpal::SampleFormat::F32)
-        .ok_or_else(|| "No f32 output config for test note".to_owned())?;
-    let output_rate = 48_000_u32.clamp(output_config.min_sample_rate(), output_config.max_sample_rate());
-    let mut config = output_config.with_sample_rate(output_rate).config();
-    config.buffer_size = preferred_low_latency_buffer(output_config.buffer_size());
+    let (device, config) = synth_output("test note")?;
     let sample_rate = SampleRate(config.sample_rate);
     let channels = usize::from(config.channels);
     // Тест-нота звучит по текущему камертону, чтобы совпадать с анализом.

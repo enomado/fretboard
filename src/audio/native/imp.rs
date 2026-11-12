@@ -102,6 +102,7 @@ use drone::DroneSynth;
 use output::{
     build_monitor_output,
     play_test_note_thread,
+    synth_output,
 };
 use recorder::{
     RecorderHandle,
@@ -777,19 +778,7 @@ impl AudioContext {
     /// [`DroneState`] (try_lock каждый блок), голоса держат фазу между
     /// блоками и сглаживаются по амплитуде → щелчков нет даже на пульсе/арпе.
     fn build_drone_stream(&self) -> Result<cpal::Stream, String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "No output device for drone".to_owned())?;
-        let mut supported = device
-            .supported_output_configs()
-            .map_err(|e| format!("Drone output configs error: {e}"))?;
-        let output_config = supported
-            .find(|config| config.sample_format() == cpal::SampleFormat::F32)
-            .ok_or_else(|| "No f32 output config for drone".to_owned())?;
-        let output_rate = 48_000_u32.clamp(output_config.min_sample_rate(), output_config.max_sample_rate());
-        let mut config = output_config.with_sample_rate(output_rate).config();
-        config.buffer_size = preferred_low_latency_buffer(output_config.buffer_size());
+        let (device, config) = synth_output("drone")?;
         let sample_rate = SampleRate(config.sample_rate);
         let channels = usize::from(config.channels);
 
