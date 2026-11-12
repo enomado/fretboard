@@ -419,7 +419,10 @@ pub fn midi_to_y(geom: &StaffGeom, style: AccidentalStyle, clef: Clef, midi_f: f
 ///
 /// `emphasize` draws it larger with a coloured ring — used for the note that is
 /// currently sounding.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "note, notation context (style/clef/key) and per-call colours are independent inputs of one paint"
+)]
 pub fn draw_note(
     painter: &Painter,
     geom: &StaffGeom,

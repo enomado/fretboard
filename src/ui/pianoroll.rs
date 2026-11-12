@@ -355,7 +355,10 @@ impl RollMapping {
 ///
 /// `gutters` decides what `rect` spends beside the plot — see [`Gutters`]; the right-hand
 /// meter is drawn only where there is a gutter for it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent per-frame inputs of one paint call; the coupled ones already travel as RollMapping/TimeAxis"
+)]
 pub fn draw_pitch_roll(
     painter: &Painter,
     rect: Rect,
@@ -530,7 +533,6 @@ fn draw_playhead(painter: &Painter, map: RollMapping) {
 /// coloured by the energy at that pitch in the **current** (newest) heat column —
 /// dim when nothing sounds there, bright cyan when it does. Sitting at the playhead
 /// edge, it reads as a live per-note level meter of what is playing right now.
-#[allow(clippy::too_many_arguments)]
 fn draw_right_scale(
     painter: &Painter,
     map: RollMapping,

@@ -32,9 +32,15 @@ fn connect_subsecond() {
             std::process::id()
         );
 
-        let (mut websocket, _) = match tungstenite::connect(uri) {
+        // The endpoint exists only because `dx serve` launched us and exported
+        // its address; failing to reach it means hot reload is off for this run,
+        // which the developer should see instead of guessing why edits do nothing.
+        let (mut websocket, _) = match tungstenite::connect(&uri) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(err) => {
+                eprintln!("subsecond: devserver {uri} unreachable, hot reload off: {err}");
+                return;
+            }
         };
 
         while let Ok(msg) = websocket.read() {
@@ -43,7 +49,25 @@ fn connect_subsecond() {
                 && msg.for_pid == Some(std::process::id())
                 && let Some(jump_table) = msg.jump_table
             {
-                unsafe { subsecond::apply_patch(jump_table).unwrap() };
+                // SAFETY: trust rests on the producer, not on anything checked here.
+                // The table comes from the `dx serve` instance that built and
+                // launched this very binary (its address is in our environment
+                // only in that case); dx links the patch against this build's
+                // symbols, and `apply_patch` rebases every address by the
+                // difference between `table.aslr_reference` and our live
+                // `aslr_reference()` sent in the handshake above. The `for_pid`
+                // match only routes the message to this process among several
+                // clients of one devserver; it does not validate the pointers.
+                // A malformed table is UB by subsecond's contract — this path is
+                // a dev-only build feature and never runs without dx.
+                let patched = unsafe { subsecond::apply_patch(jump_table) };
+                // Dlopen of the patch library is an external failure (file gone,
+                // linker output broken). Report and keep listening: the next save
+                // produces a fresh patch, whereas a panic here would silently kill
+                // hot reload for the rest of the session.
+                if let Err(err) = patched {
+                    eprintln!("subsecond: patch not applied: {err}");
+                }
             }
         }
     });

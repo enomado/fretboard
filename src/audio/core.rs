@@ -206,8 +206,15 @@ impl SharedState {
 }
 
 // Used by the native engine; the wasm worker reports errors a different way, so
-// it's dead code in wasm builds — silence the lint rather than split the module.
-#[allow(dead_code)]
+// it's dead code in wasm builds only — `expect` there keeps the exemption from
+// outliving that fact, and native builds still warn if the callers disappear.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        dead_code,
+        reason = "only the native engine reports errors through SharedState"
+    )
+)]
 pub(crate) fn set_shared_error(shared: &Arc<Mutex<SharedState>>, msg: &str) {
     shared.lock().unwrap().status = AudioStatus::Error(msg.to_owned());
 }

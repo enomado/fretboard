@@ -136,7 +136,13 @@ fn whitening_bins(bin_hz: f32) -> usize {
 
 /// Independent H4/H5 experiments. Baseline remains the default until acceptance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // H4/H5 alternatives are selected only by the benchmark, never the engine.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "H4/H5 alternatives are selected only by the benchmark, never the engine"
+    )
+)]
 pub(crate) enum ScoringVariant {
     #[default]
     Baseline,
