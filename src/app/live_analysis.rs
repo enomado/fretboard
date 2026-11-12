@@ -32,8 +32,6 @@ use crate::audio::types::{
     AudioInputKind,
     TunerReading,
 };
-use crate::core_types::note::Accidental;
-use crate::core_types::pitch::PCNote;
 use crate::ui::segmented::SegmentedButton;
 use crate::ui::snail::{
     self,
@@ -126,9 +124,7 @@ impl App {
         let selected_input_id = self.audio.selected_input_id();
         let selected_input_kind = self.audio_inputs.kind_of(selected_input_id.as_deref());
         let tuning = self.tuning_kind.to_tuning();
-        let root_pc = PCNote::from_note(self.root_note, Accidental::Natural);
-        let scale = self.scale_kind.to_scale(root_pc);
-        let tuner_targets = self.filtered_tuner_targets(&tuning, &scale);
+        let tuner_targets = self.filtered_tuner_targets(&tuning);
         let target = tuner_targets.first();
 
         let (pad, radius) = theme::card_pad(ui.ctx(), 14, 22);

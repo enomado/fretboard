@@ -68,6 +68,11 @@ impl Tuning {
         *self.v.get(index.0 - 1).unwrap()
     }
 
+    /// Нота, которая звучит на `string`, прижатой на `fret` (`Fret(0)` — открытая струна).
+    pub fn fretted(&self, string: GString, fret: Fret) -> PNote {
+        self.note(string).add(fret.semitones())
+    }
+
     pub fn string_count(&self) -> usize {
         self.v.len()
     }

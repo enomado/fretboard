@@ -35,6 +35,7 @@ use crate::core_types::tuning::{
     Tuning,
 };
 use crate::ui::fretboard::draw::{
+    NOTE_PILL,
     draw_fret_lines,
     draw_fretboard_scale,
     draw_string_lines_scale,
@@ -60,7 +61,7 @@ impl App {
         let tuning = self.tuning_kind.to_tuning();
         let root_pc = PCNote::from_note(self.root_note, Accidental::Natural);
         let scale = self.scale_kind.to_scale(root_pc);
-        let tuner_targets = self.filtered_tuner_targets(&tuning, &scale);
+        let tuner_targets = self.filtered_tuner_targets(&tuning);
         let resonator_targets = self.resonator_fretboard_targets(&tuning);
         let accidental = self.audio.analysis_settings().accidental;
 
@@ -163,10 +164,10 @@ impl App {
         for string in fretboard.iter_strings() {
             for fret in fretboard.iter_frets() {
                 let center = fretboard.note_center(string, fret);
-                let rect = Rect::from_center_size(center, vec2(34.0, 22.0));
+                let rect = Rect::from_center_size(center, NOTE_PILL + HOVER_SLOP);
 
                 if rect.contains(pointer_pos) {
-                    let note = fretboard.tuning.note(string).add(fret.semitones());
+                    let note = fretboard.tuning.fretted(string, fret);
                     let degree = scale.degree(note.to_pc().1);
 
                     return Some(HoveredNote {
@@ -235,7 +236,7 @@ impl App {
         );
     }
 
-    pub(super) fn filtered_tuner_targets(&self, tuning: &Tuning, _scale: &Scale) -> Vec<TunerTarget> {
+    pub(super) fn filtered_tuner_targets(&self, tuning: &Tuning) -> Vec<TunerTarget> {
         let Some(reading) = self.audio.reading() else {
             return Vec::new();
         };
@@ -246,9 +247,8 @@ impl App {
         let mut matches = Vec::new();
 
         for string in tuning.iter_strings() {
-            let open = tuning.note(string);
-            for fret in (0..=18).map(Fret) {
-                let note = open.add(fret.semitones());
+            for fret in target_frets() {
+                let note = tuning.fretted(string, fret);
                 if note.as_u8() != detected_midi {
                     continue;
                 }
@@ -289,9 +289,8 @@ impl App {
         let mut matches = Vec::new();
 
         for string in tuning.iter_strings() {
-            let open = tuning.note(string);
-            for fret in (0..=18).map(Fret) {
-                let note = open.add(fret.semitones());
+            for fret in target_frets() {
+                let note = tuning.fretted(string, fret);
                 let midi = note.as_u8() as usize;
                 let Some(note_index) = midi.checked_sub(min_midi) else {
                     continue;
@@ -362,6 +361,17 @@ impl App {
 
 /// Frets 1–18, as the card's counter says.
 const VISIBLE_FRETS: std::ops::Range<Fret> = Fret(1)..Fret(19);
+
+/// Where the tuner and the resonator look for a detected note: the open string (marked
+/// at the nut) plus every fret the card shows. Tied to [`VISIBLE_FRETS`] so a target is
+/// never placed on a fret the neck does not draw.
+fn target_frets() -> impl Iterator<Item = Fret> {
+    (0..VISIBLE_FRETS.end.0).map(Fret)
+}
+
+/// Hover hit area around a note pill: a little larger than the drawn [`NOTE_PILL`] so the
+/// pointer need not land exactly on it.
+const HOVER_SLOP: Vec2 = vec2(4.0, 6.0);
 
 /// Below this card width the neck turns vertical. At 600 dp the horizontal neck's
 /// 18 log-spaced frets already sit closer than a note pill is wide from about the

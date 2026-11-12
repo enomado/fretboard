@@ -30,7 +30,7 @@
 - [x] phone-screen-switching — сессия 18: «назад» Android (пикер → прошлая панель → свернуть, не во время записи), настройки на Android наконец сохраняются, переключение/поворот сохраняют панели попиксельно; вопросы в хендофе. Переключение экранов: выбор панели (вопрос s13 №1 — сейчас «все видны после одного тапа»), кнопка/жест «назад» Android, сохранение состояния при переключении и повороте (скролл, зум ролла, выделение, позиция грифа), переключение при идущей записи/воспроизведении/дроне (звук не рвётся, запись не теряется). kittest-сценарии на каждый переход; дефекты — фикс.
 - [x] phone-screens-fix — сессия 19: все контролы 16 панелей ≥44 dp на 4 размерах (было ниже на 9 панелях), общий `ui::slider_row::SliderRow` и подпись+комбо неразрывны, вход на Android больше не сбрасывается на дефолтный; s13 №3 решён «по месту» с замером, см. хендоф. Остаток дефектов из phone-screens-inventory и phone-screen-switching по убыванию пользы; вопрос s13 №3 (мобильный `interact_size` глобально или по месту) — предложить с замером, сколько экранов задевает.
 - [x] phone-validation — сессия 20: обход 16 панелей × 4 размера, исправлены отрыв «Root», висящие `|` (`ui::wrap_row`) и десктопные поля 9 карточек на телефоне; release-APK собран; устройства в adb не было — живой прогон за Стасом. Повторный kittest-обход всех экранов и переходов на тех же ширинах, Android `--lib` и сборка APK; живой прогон на устройстве — только если `adb devices -l` показывает устройство и соседние серии (wlphone, openlinks) его сейчас не держат (спросить их по имени через SendMessage), иначе назвать «за Стасом». Итог: что исправлено, что осталось, вопросы.
-- [ ] reuse-and-boundaries — разобрать дубли, feature envy, длинные цепочки, data/arg clumps и циклы модулей; колокализовать инварианты, переиспользуя существующее.
+- [x] reuse-and-boundaries — сессии 21–22: схема id входов и поиск по списку — один `audio::input_route` (iter-chain 2 группы → 0; кнопка «System» без системного входа больше не включает микрофон); «струна+лад → нота» — `Tuning::fretted`, лады целей тюнера/резонатора привязаны к `VISIBLE_FRETS`, хит-тест ховера — от `NOTE_PILL`; `Scale::notes` без пересчёта. Повторный прогон и разбор FP — в backlog ниже. Разобрать дубли, feature envy, длинные цепочки, data/arg clumps и циклы модулей; колокализовать инварианты, переиспользуя существующее.
 - [ ] audio-code-smells — разобрать подтверждённые smells native/wasm capture, workers, replay и DSP; сохранить аудиочасы, численные алгоритмы и realtime-свойства.
 - [ ] ui-code-smells — разобрать применимые egui-детекторы, состояние панелей, диапазоны и ввод; сохранить поведение, проверить изменённую интеракцию egui_kittest.
 - [ ] remaining-findings — исправить оставшиеся приоритетные подтверждённые находки baseline, проверить policy-check и устаревшие allowlist при наличии политики; не изобретать работу ради счётчика.
@@ -853,9 +853,8 @@ P1 — подтверждённая ошибка внешнего ввода; P2
 | Область / приоритет | Адрес и следующий конкретный разбор |
 |---|---|
 | error-contracts — закрыто s11 | load_marks/MarksFile и PITCH_BENCH_LIMIT исправлены (см. хендоф). Остальные env defaults pitch_bench означают отсутствие фильтра/переопределения; instrument_filter None при unset законен. |
-| reuse-and-boundaries / P2 | `app.rs:365,401,407,413`, `app/controls.rs:59,63,111`: 7 повторных поисков `AudioInputOption` по id/kind, 2 группы обоих движков. Общая навигация должна сохранять приоритет preferred/fallback и реальное отсутствие устройства. |
-| reuse-and-boundaries / P3 | `audio/core.rs:307,498`: идентичные push_samples-обёртки; `native/imp/devices.rs:324` и `bin/mic_probe.rs:403`: повтор device label. Обёртки разных pipeline не требуют объединения DSP; оценить только полезный общий контракт. Local cycle `core_types::note ↔ pitch` низкоприоритетный, ожидаем для представлений одной ноты. |
-| audio-code-smells / P2 | `native/imp.rs:239,361–480`: unbounded очередь команд при медленном открытии устройства; проверить поток UI→control thread и способ ограничения/коалесцирования без блокирования UI. `core.rs:307,498`/arg-clump AudioContext — учитывать владение/порядок остановки. |
+| reuse-and-boundaries — закрыто s22 | Повторный прогон на текущем дереве (Dylint, exit 0, `stats` 103 файла/1410 fn): iter-chain 15 сайтов/**0 групп** (было 2: все поиски `AudioInputOption` теперь внутри `AudioInputList`); dep-cycle 0 cross-cut/1 local (`note ⇄ pitch`, ожидаем); feature-envy 22 (6 demoted); arg-clump 12 param/6 field клумпов. Исправлено: `audio::input_route` (схема id + навигация), `Tuning::fretted` (4 копии), `target_frets()` от `VISIBLE_FRETS` вместо `0..=18`, `HOVER_SLOP` от `NOTE_PILL` вместо 34×22, мёртвый `_scale`, `Scale::notes` → `&[PCNote]`. FP и передачи — ниже. |
+| audio-code-smells / P2 | `native/imp.rs:239,361–480`: unbounded очередь команд при медленном открытии устройства; проверить поток UI→control thread и способ ограничения/коалесцирования без блокирования UI. `core.rs:307,498`/arg-clump AudioContext — учитывать владение/порядок остановки. Из reuse-and-boundaries (s22): две одинаковые обёртки `push_samples` → `push_samples_at` (`core.rs:312,507`) и клумп `(shared, settings, input_gain, input_level)` в обоих pipeline — решать вместе. |
 | audio-code-smells / P2 | `dsp/rtswipe.rs:499`, `sieve.rs:425`, `swipe.rs:612`, `trellis.rs:320`: 4 compiler domain NaN clamps, плюс 19 fold. Прочитать finite/nonnegative контракты источников; не менять sqrt/log/likelihood и эталоны ради счётчика. |
 | ui-code-smells / P2 | `ui/pianoroll.rs:193`, `app/take_roll.rs:537`: вычисляемые Rect при узком plot и клиппинге marks; проверить реальные min/max и ввод через egui_kittest. `controls.rs:44,646`, `ui/snail.rs:64`: длинные UI-функции/over-borrow; выносить только связный инвариант, не набор виджетов ради LOC. |
 | remaining-findings / P2 | `src/main.rs:48`: единственный desktop unsafe без объяснения доверия к jump table; прочитать subsecond apply_patch Safety и контракт devserver, не сочинять гарантию корректности указателей по одному PID. MCP 182 dead-pub/24 missing Debug — только выборочный разбор реальных потребителей. |
@@ -886,5 +885,19 @@ P1 — подтверждённая ошибка внешнего ввода; P2
   обеспечен кодом. Цвета спектра/высоты и локальные const разрешены `tokens.rs`.
   Два MUTE и большинство PANIC-ONLY — диагностические DSP/preview probes;
   не придумывать численный эталон вместо их роли.
+- reuse-and-boundaries (s22). Feature-envy: 11 хитов из 16 — панель рисует свой DTO
+  (`AnalysisSettings`, `ResonatorReading`, `TunerReading`, `DroneState`, `ScaleFinderConfig`,
+  `RollMapping`, `HoveredNote`…), переносить рисовалку в `audio::types` нельзя;
+  `hovered_note`/`filtered_tuner_targets` после `Tuning::fretted` только зовут методы модели; `MethodScores::blended` — симметричное
+  взвешенное среднее двух одинаковых бандлов; `PyinFrontend::frame`, `SalienceDecoder::decode`
+  — DSP, не трогаем. Arg-clump: `DroneSynth` — осознанный realtime-снимок `DroneState`
+  (u8-ноты, samples_per_step, таблица частот), не дубль; `take_roll::Marking` — взведённая
+  полуотметка до `NoteMark`; `Chord`/`Scale` — разные модели (Chord только в тестах);
+  (string, fret) в `TunerTarget`/`ResonatorTarget`/`HoveredNote` — новый тип не оправдан.
+  `cpal_device_display_name` в `bin/mic_probe.rs` — отдельный bin без доступа к приватному
+  `native::imp`; расширять API ради 5 строк не стали. Обёртки `push_samples` двух pipeline и
+  arg-clump `(shared, settings, input_gain, input_level)` переданы в audio-code-smells.
+  Сужение: `kind_of`/монитор узнают системный звук по id только у Pulse-монитора и WASAPI
+  loopback; прежняя проверка `.monitor` у не-Pulse id (такие id движок не строит) снята.
 - Locked §7, H3/H7, ремонтный слой, sample clock, две staff-линейки и
   независимость pitch/heat сохранены. Чужая `.claude/` не изменялась.

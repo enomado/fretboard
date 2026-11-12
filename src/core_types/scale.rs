@@ -10,7 +10,8 @@ pub struct Scale {
     pub root:      PCNote,        // корневая нота
     pub intervals: Vec<Interval>, // интервалы в полутонах от корня
 
-    pcs_set: Vec<PCNote>, // для быстрого contains
+    // Ноты лада (`root + interval`) в порядке ступеней: `notes`, `contains`, `degree`.
+    pcs_set: Vec<PCNote>,
 }
 
 impl Scale {
@@ -26,9 +27,9 @@ impl Scale {
         }
     }
 
-    pub fn notes(&self) -> Vec<PCNote> {
-        let root_val = &self.root;
-        self.intervals.iter().map(|i| root_val.add(i)).collect()
+    /// Ноты лада в порядке ступеней — те же, что посчитал конструктор.
+    pub fn notes(&self) -> &[PCNote] {
+        &self.pcs_set
     }
 
     pub fn major(root: PCNote) -> Self {

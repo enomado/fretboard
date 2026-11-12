@@ -57,7 +57,7 @@ where
     for string in fretboard.iter_strings() {
         for fret in fretboard.iter_frets() {
             let pos = fretboard.note_center(string, fret);
-            let note = fretboard.tuning.note(string).add(fret.semitones());
+            let note = fretboard.tuning.fretted(string, fret);
 
             let color = mark.mark(&note);
             let note_rect = Rect::from_center_size(pos, NOTE_PILL);
