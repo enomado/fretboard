@@ -11,6 +11,8 @@ mod core;
 // (its absence is how the melody line came to be driven from pYIN alone at 128 ms
 // without anyone noticing); it simply no longer needs a hole in the wall.
 mod dsp;
+// Схема id входов и навигация по списку входов: общая для движка и UI.
+pub mod input_route;
 pub(crate) mod sample_rate;
 // The engine wired as the platform layers wire it, for tests that must measure what ships
 // (`core`'s wiring tests, `dsp::pitch_bench`'s melody line).

@@ -26,9 +26,7 @@ static APP: OnceLock<AndroidApp> = OnceLock::new();
 
 /// Remember the app handle. Called once, from `android_main`, before eframe starts.
 pub fn init(app: &AndroidApp) {
-    APP.set(app.clone())
-        .ok()
-        .expect("android_insets::init is called once");
+    APP.set(app.clone()).expect("android_insets::init is called once");
 }
 
 /// The system-bar insets of the current frame, in egui points (rounded up: a bar's last

@@ -37,10 +37,13 @@ use eframe::{
 use web_time::Instant;
 
 use crate::audio::AudioEngine;
+use crate::audio::input_route::{
+    AudioInputList,
+    InputRoute,
+};
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::types::{
     AudioInputKind,
-    AudioInputOption,
     AudioStatus,
     TakeOnDisk,
     TakeReport,
@@ -253,7 +256,7 @@ impl WorkspaceTab {
 
 pub struct App {
     audio: AudioEngine,
-    audio_inputs: Vec<AudioInputOption>,
+    audio_inputs: AudioInputList,
     last_audio_input_refresh: Instant,
     tuning_kind: TuningKind,
     scale_kind: ScaleKind,
@@ -340,7 +343,7 @@ impl App {
 
         let persisted = Self::load_persistent(cc);
 
-        let mut app = Self::with_engine(audio, audio_inputs);
+        let mut app = Self::with_engine(audio, AudioInputList::new(audio_inputs));
         app.refresh_corpus();
 
         // Restore last session's preferences over the defaults built above.
@@ -358,12 +361,12 @@ impl App {
     /// ставятся на контекст, а не на `App`.
     #[cfg(test)]
     fn for_ui_test() -> Self {
-        Self::with_engine(AudioEngine::without_device(), Vec::new())
+        Self::with_engine(AudioEngine::without_device(), AudioInputList::default())
     }
 
     /// Дефолты всех полей вокруг готового движка; общий для `new` и UI-стенда,
     /// чтобы тесты видели ровно тот `App`, что стартует у пользователя.
-    fn with_engine(audio: AudioEngine, audio_inputs: Vec<AudioInputOption>) -> Self {
+    fn with_engine(audio: AudioEngine, audio_inputs: AudioInputList) -> Self {
         Self {
             audio,
             audio_inputs,
@@ -390,66 +393,24 @@ impl App {
         }
     }
 
-    fn selected_input_kind(&self, selected_input_id: Option<&str>) -> AudioInputKind {
-        if let Some(id) = selected_input_id
-            && (id.starts_with("cpal-loopback::")
-                || id.ends_with("@DEFAULT_MONITOR@")
-                || id.ends_with(".monitor"))
-        {
-            return AudioInputKind::System;
-        }
-
-        selected_input_id
-            .and_then(|id| self.audio_inputs.iter().find(|option| option.id == id))
-            .map(|option| option.kind)
-            .unwrap_or(AudioInputKind::Other)
+    fn refresh_audio_inputs(&mut self) {
+        self.audio_inputs = AudioInputList::new(self.audio.available_inputs());
+        self.last_audio_input_refresh = Instant::now();
     }
 
-    fn refresh_audio_inputs(&mut self) {
-        self.audio_inputs = self.audio.available_inputs();
-        self.last_audio_input_refresh = Instant::now();
+    /// Кнопка вида входа: выбрать предпочтительный вход этого вида по свежему
+    /// списку. Нет такого входа — выбор не меняется (см. `AudioInputList::preferred`).
+    fn select_preferred_input(&mut self, kind: AudioInputKind) {
+        self.refresh_audio_inputs();
+        if let Some(option) = self.audio_inputs.preferred(kind) {
+            self.audio.set_selected_input_id(Some(option.id.clone()));
+        }
     }
 
     fn refresh_audio_inputs_if_stale(&mut self) {
         if self.last_audio_input_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_audio_inputs();
         }
-    }
-
-    fn preferred_input_id(&self, kind: AudioInputKind) -> Option<String> {
-        let preferred_pulse_id = match kind {
-            AudioInputKind::Microphone => Some("pulse::@DEFAULT_SOURCE@"),
-            AudioInputKind::System => Some("pulse::@DEFAULT_MONITOR@"),
-            AudioInputKind::Other => None,
-        };
-
-        let concrete_pulse_microphone = (kind == AudioInputKind::Microphone).then(|| {
-            self.audio_inputs.iter().find(|option| {
-                option.kind == AudioInputKind::Microphone
-                    && option.id.starts_with("pulse::")
-                    && option.id != "pulse::@DEFAULT_SOURCE@"
-            })
-        });
-
-        concrete_pulse_microphone
-            .flatten()
-            .or_else(|| {
-                preferred_pulse_id.and_then(|preferred_id| {
-                    self.audio_inputs.iter().find(|option| option.id == preferred_id)
-                })
-            })
-            .or_else(|| {
-                (kind == AudioInputKind::System)
-                    .then(|| {
-                        self.audio_inputs
-                            .iter()
-                            .find(|option| option.id.starts_with("cpal-loopback::"))
-                    })
-                    .flatten()
-            })
-            .or_else(|| self.audio_inputs.iter().find(|option| option.kind == kind))
-            .or_else(|| self.audio_inputs.first())
-            .map(|option| option.id.clone())
     }
 }
 
@@ -553,79 +514,53 @@ fn input_level_label(input_kind: AudioInputKind) -> &'static str {
     }
 }
 
-fn input_backend_label(selected_input_id: Option<&str>) -> &'static str {
-    match selected_input_id {
-        Some(id) if id.starts_with("pulse::") => "PulseAudio",
-        Some(id) if id.starts_with("cpal-loopback::") => "WASAPI loopback",
-        Some(id) if id.starts_with("cpal::") => "CPAL",
-        Some(_) => "Custom",
-        None => "None",
+// Подписи маршрута входа. Схему id разбирает `InputRoute::classify`; здесь — только слова.
+
+fn input_backend_label(route: InputRoute) -> &'static str {
+    match route {
+        InputRoute::PulseDefaultSource | InputRoute::PulseMonitor | InputRoute::PulseSource => "PulseAudio",
+        InputRoute::CpalLoopback => "WASAPI loopback",
+        InputRoute::CpalDevice { .. } => "CPAL",
+        InputRoute::Custom => "Custom",
     }
 }
 
 fn input_source_debug_label(selected_input_id: Option<&str>) -> String {
     match selected_input_id {
-        Some(id) => format!("{} • {}", input_backend_label(Some(id)), id),
+        Some(id) => format!("{} • {}", input_backend_label(InputRoute::classify(id)), id),
         None => "No input selected".to_owned(),
     }
 }
 
 fn input_path_class_label(selected_input_id: Option<&str>) -> &'static str {
-    match selected_input_id {
-        Some(id) if id.starts_with("pulse::@DEFAULT_SOURCE@") => "Direct source",
-        Some(id)
-            if id.starts_with("pulse::")
-                && (id.ends_with("@DEFAULT_MONITOR@") || id.ends_with(".monitor")) =>
-        {
-            "Monitor source"
-        }
-        Some(id) if id.starts_with("cpal-loopback::") => "Loopback source",
-        Some(id) if id.starts_with("pulse::") => "Direct source",
-        Some(id) if id.starts_with("cpal::") && is_compat_input_path(id) => "Compat path",
-        Some(id) if id.starts_with("cpal::") => "Device path",
-        Some(_) => "Custom path",
-        None => "No input",
+    let Some(id) = selected_input_id else {
+        return "No input";
+    };
+    match InputRoute::classify(id) {
+        InputRoute::PulseDefaultSource | InputRoute::PulseSource => "Direct source",
+        InputRoute::PulseMonitor => "Monitor source",
+        InputRoute::CpalLoopback => "Loopback source",
+        InputRoute::CpalDevice { compat: true } => "Compat path",
+        InputRoute::CpalDevice { compat: false } => "Device path",
+        InputRoute::Custom => "Custom path",
     }
 }
 
 fn input_path_detail(selected_input_id: Option<&str>) -> &'static str {
-    match selected_input_id {
-        Some(id) if id.starts_with("pulse::@DEFAULT_SOURCE@") => {
-            "Server-chosen live source. Usually the safest low-friction path."
-        }
-        Some(id)
-            if id.starts_with("pulse::")
-                && (id.ends_with("@DEFAULT_MONITOR@") || id.ends_with(".monitor")) =>
-        {
-            "Loopback / monitor source exposed by the audio server."
-        }
-        Some(id) if id.starts_with("cpal-loopback::") => {
-            "Default Windows output captured through WASAPI loopback."
-        }
-        Some(id) if id.starts_with("pulse::") => "Direct Pulse/PipeWire source path.",
-        Some(id) if id.starts_with("cpal::") && is_compat_input_path(id) => {
+    let Some(id) = selected_input_id else {
+        return "Choose an input to inspect the route.";
+    };
+    match InputRoute::classify(id) {
+        InputRoute::PulseDefaultSource => "Server-chosen live source. Usually the safest low-friction path.",
+        InputRoute::PulseMonitor => "Loopback / monitor source exposed by the audio server.",
+        InputRoute::CpalLoopback => "Default Windows output captured through WASAPI loopback.",
+        InputRoute::PulseSource => "Direct Pulse/PipeWire source path.",
+        InputRoute::CpalDevice { compat: true } => {
             "Compatibility device. Often adds plugin buffering or resampling on Linux."
         }
-        Some(id) if id.starts_with("cpal::") => "Direct host device via CPAL.",
-        Some(_) => "Custom audio path.",
-        None => "Choose an input to inspect the route.",
+        InputRoute::CpalDevice { compat: false } => "Direct host device via CPAL.",
+        InputRoute::Custom => "Custom audio path.",
     }
-}
-
-fn is_compat_input_path(input_id: &str) -> bool {
-    let lowered = input_id.to_lowercase();
-    [
-        "default",
-        "pulse",
-        "sysdefault",
-        "front:",
-        "surround",
-        "plug",
-        "dmix",
-        "dsnoop",
-    ]
-    .iter()
-    .any(|needle| lowered.contains(needle))
 }
 
 fn monitor_output_debug_label(output_name: Option<&str>, output_sample_rate: Option<SampleRate>) -> String {
@@ -654,9 +589,7 @@ fn output_has_bluetooth_risk(output_name: Option<&str>) -> bool {
 }
 
 fn input_supports_monitor(selected_input_id: Option<&str>) -> bool {
-    selected_input_id.is_some_and(|id| {
-        !id.starts_with("cpal-loopback::") && !id.ends_with("@DEFAULT_MONITOR@") && !id.ends_with(".monitor")
-    })
+    selected_input_id.is_some_and(|id| !InputRoute::classify(id).captures_system_output())
 }
 
 fn waiting_prompt(input_kind: AudioInputKind) -> &'static str {

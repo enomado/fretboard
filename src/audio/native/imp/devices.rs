@@ -16,11 +16,11 @@ use cpal::{
     SupportedStreamConfig,
 };
 
+use super::LOW_LATENCY_TARGET_FRAMES;
 #[cfg(target_os = "windows")]
-use super::CPAL_DEFAULT_OUTPUT_LOOPBACK_ID;
-use super::{
+use crate::audio::input_route::CPAL_DEFAULT_OUTPUT_LOOPBACK_ID;
+use crate::audio::input_route::{
     CPAL_INPUT_ID_PREFIX,
-    LOW_LATENCY_TARGET_FRAMES,
     PULSE_DEFAULT_MONITOR_ID,
     PULSE_DEFAULT_SOURCE_ID,
     PULSE_INPUT_ID_PREFIX,
@@ -434,7 +434,7 @@ mod tests {
         keep_route_id,
         parse_pulse_source_input_options,
     };
-    use crate::audio::native::imp::{
+    use crate::audio::input_route::{
         PULSE_DEFAULT_MONITOR_ID,
         PULSE_DEFAULT_SOURCE_ID,
     };

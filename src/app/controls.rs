@@ -56,20 +56,14 @@ impl App {
         let mut monitor_gain = self.audio.monitor_gain();
         let status = self.audio.status();
         let selected_input_id = self.audio.selected_input_id();
-        let selected_input_kind = self.selected_input_kind(selected_input_id.as_deref());
+        let selected_input_kind = self.audio_inputs.kind_of(selected_input_id.as_deref());
         let monitor_supported = input_supports_monitor(selected_input_id.as_deref());
         let input_sample_rate = self.audio.current_input_sample_rate();
         let monitor_output_sample_rate = self.audio.monitor_output_sample_rate();
         let output_device_name = self.audio.default_output_device_name();
         let frame_width = ui.available_width();
-        let has_system_input = self
-            .audio_inputs
-            .iter()
-            .any(|option| option.kind == AudioInputKind::System);
-        let has_microphone_input = self
-            .audio_inputs
-            .iter()
-            .any(|option| option.kind == AudioInputKind::Microphone);
+        let has_system_input = self.audio_inputs.has_kind(AudioInputKind::System);
+        let has_microphone_input = self.audio_inputs.has_kind(AudioInputKind::Microphone);
         let (pad, radius) = theme::card_pad(ui.ctx(), 16, 18);
 
         Frame::new()
@@ -94,10 +88,7 @@ impl App {
                         )
                         .min_width(104.0);
                         if ui.add_enabled(has_microphone_input, mic_button).clicked() {
-                            self.refresh_audio_inputs();
-                            if let Some(input_id) = self.preferred_input_id(AudioInputKind::Microphone) {
-                                self.audio.set_selected_input_id(Some(input_id));
-                            }
+                            self.select_preferred_input(AudioInputKind::Microphone);
                         }
 
                         let system_button = SegmentedButton::new(
@@ -106,16 +97,13 @@ impl App {
                         )
                         .min_width(88.0);
                         if ui.add_enabled(has_system_input, system_button).clicked() {
-                            self.refresh_audio_inputs();
-                            if let Some(input_id) = self.preferred_input_id(AudioInputKind::System) {
-                                self.audio.set_selected_input_id(Some(input_id));
-                            }
+                            self.select_preferred_input(AudioInputKind::System);
                         }
                     });
 
                     let selected_input_label = selected_input_id
                         .as_deref()
-                        .and_then(|id| self.audio_inputs.iter().find(|option| option.id == id))
+                        .and_then(|id| self.audio_inputs.find(id))
                         .map(|option| option.label.clone())
                         .unwrap_or_else(|| "Choose input device".to_owned());
 
@@ -126,7 +114,7 @@ impl App {
                             .caption(RowCaption::new("Device"))
                             .min_width(340.0_f32.min(ui.max_rect().width()))
                             .show(ui, |ui| {
-                                for option in &self.audio_inputs {
+                                for option in self.audio_inputs.iter() {
                                     if ui
                                         .selectable_label(
                                             selected_input_id.as_deref() == Some(option.id.as_str()),

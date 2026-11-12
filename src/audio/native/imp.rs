@@ -133,14 +133,10 @@ use crate::audio::dsp::analysis_math::{
     NOTE_BUCKET_MAX_MIDI,
     NOTE_BUCKET_MIN_MIDI,
 };
+use crate::audio::input_route::PULSE_INPUT_ID_PREFIX;
 use crate::audio::sample_rate::SampleRate;
 
-const CPAL_INPUT_ID_PREFIX: &str = "cpal::";
-#[cfg(target_os = "windows")]
-const CPAL_DEFAULT_OUTPUT_LOOPBACK_ID: &str = "cpal-loopback::@DEFAULT_OUTPUT@";
-const PULSE_INPUT_ID_PREFIX: &str = "pulse::";
-const PULSE_DEFAULT_SOURCE_ID: &str = "pulse::@DEFAULT_SOURCE@";
-const PULSE_DEFAULT_MONITOR_ID: &str = "pulse::@DEFAULT_MONITOR@";
+// Схема id входов (`pulse::`, `cpal::`, …) — в `audio::input_route`.
 const PULSE_CAPTURE_RATE: SampleRate = SampleRate(48_000);
 const LOW_LATENCY_TARGET_FRAMES: u32 = 256;
 

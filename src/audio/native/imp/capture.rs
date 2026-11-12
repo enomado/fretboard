@@ -37,7 +37,6 @@ use ringbuf::traits::Producer;
 use super::recorder::RecorderTap;
 use super::workers::AnalysisWorker;
 use super::{
-    PULSE_INPUT_ID_PREFIX,
     SampleProducer,
     report_stream_error,
 };
@@ -45,6 +44,7 @@ use crate::audio::core::{
     SharedState,
     set_shared_error,
 };
+use crate::audio::input_route::PULSE_INPUT_ID_PREFIX;
 use crate::audio::sample_rate::SampleRate;
 
 const PULSE_CAPTURE_LATENCY_MS: u32 = 20;

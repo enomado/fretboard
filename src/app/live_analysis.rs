@@ -59,7 +59,7 @@ impl App {
         let input_level = self.audio.input_level();
         let waveform = self.audio.input_waveform();
         let selected_input_id = self.audio.selected_input_id();
-        let selected_input_kind = self.selected_input_kind(selected_input_id.as_deref());
+        let selected_input_kind = self.audio_inputs.kind_of(selected_input_id.as_deref());
 
         let (pad, radius) = theme::card_pad(ui.ctx(), 14, 22);
         Frame::new()
@@ -124,7 +124,7 @@ impl App {
         let reading = self.audio.reading();
         let input_level = self.audio.input_level();
         let selected_input_id = self.audio.selected_input_id();
-        let selected_input_kind = self.selected_input_kind(selected_input_id.as_deref());
+        let selected_input_kind = self.audio_inputs.kind_of(selected_input_id.as_deref());
         let tuning = self.tuning_kind.to_tuning();
         let root_pc = PCNote::from_note(self.root_note, Accidental::Natural);
         let scale = self.scale_kind.to_scale(root_pc);
