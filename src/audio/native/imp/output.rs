@@ -1,13 +1,10 @@
 //! Output: the monitor stream (hear what is being captured) and the one-shot test
 //! note.
 
+use std::sync::Arc;
 use std::sync::atomic::{
     AtomicU32,
     Ordering,
-};
-use std::sync::{
-    Arc,
-    Mutex,
 };
 use std::thread;
 use std::time::{
@@ -30,10 +27,8 @@ use super::{
 use crate::audio::core::{
     AnalysisPipeline,
     PipelineLinks,
-    SharedState,
 };
 use crate::audio::sample_rate::SampleRate;
-use crate::audio::types::AnalysisSettings;
 use crate::core_types::pitch::{
     Midi,
     PNote,
@@ -144,17 +139,12 @@ pub(super) fn synth_output(purpose: &str) -> Result<(cpal::Device, cpal::StreamC
     Ok((device, config))
 }
 
-pub(super) fn play_test_note_thread(
-    midi: PNote,
-    shared: Arc<Mutex<SharedState>>,
-    settings: Arc<Mutex<AnalysisSettings>>,
-    input_level: Arc<AtomicU32>,
-) -> Result<(), String> {
+pub(super) fn play_test_note_thread(midi: PNote, engine_links: PipelineLinks) -> Result<(), String> {
     let (device, config) = synth_output("test note")?;
     let sample_rate = SampleRate(config.sample_rate);
     let channels = usize::from(config.channels);
     // Тест-нота звучит по текущему камертону, чтобы совпадать с анализом.
-    let reference_hz = settings.lock().unwrap().concert_pitch_hz;
+    let reference_hz = engine_links.settings.lock().unwrap().concert_pitch_hz;
     let frequency = Midi::from(midi).to_hz(reference_hz).0;
     let total_samples = sample_rate.samples_in(TEST_TONE_DURATION);
     let samples = Arc::new(test_tone_samples(frequency, sample_rate, total_samples));
@@ -185,10 +175,8 @@ pub(super) fn play_test_note_thread(
 
     // Тест-нота идёт в анализ мимо ручки «Mic gain»: свой гейн 1.0, остальные связи — движка.
     let links = PipelineLinks {
-        shared,
-        settings,
         input_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-        input_level,
+        ..engine_links
     };
     let mut pipeline = AnalysisPipeline::new(sample_rate);
     let chunk_len = sample_rate.samples_in(Duration::from_millis(20)).max(1);

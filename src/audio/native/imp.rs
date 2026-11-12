@@ -129,7 +129,6 @@ use crate::audio::core::{
     AnalysisPipeline,
     PipelineLinks,
     ResonatorPipeline,
-    SharedState,
     set_shared_error,
 };
 use crate::audio::dsp::analysis_math::{
@@ -168,10 +167,9 @@ type SampleConsumer = <HeapRb<f32> as Split>::Cons;
 // UI общается с ним через mpsc-канал и набор атомиков/мутексов.
 // ------------------------------------------------------------------
 pub struct AudioEngine {
-    shared:              Arc<Mutex<SharedState>>,
-    settings:            Arc<Mutex<AnalysisSettings>>,
-    input_gain:          Arc<AtomicU32>,
-    input_level:         Arc<AtomicU32>,
+    // Те же объекты, что получают воркеры обоих пайплайнов (клоны `Arc`): UI
+    // читает снимок/уровень и пишет настройки/гейн прямо в них.
+    links:               PipelineLinks,
     monitor_enabled:     Arc<AtomicBool>,
     monitor_gain:        Arc<AtomicU32>,
     input_sample_rate:   Arc<AtomicU32>,
@@ -237,10 +235,7 @@ impl AudioEngine {
     }
 
     fn build(spawn_audio_thread: bool) -> Self {
-        let shared = Arc::new(Mutex::new(SharedState::new()));
-        let settings = Arc::new(Mutex::new(AnalysisSettings::default()));
-        let input_gain = Arc::new(AtomicU32::new(DEFAULT_INPUT_GAIN.to_bits()));
-        let input_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let links = PipelineLinks::new(DEFAULT_INPUT_GAIN);
         let monitor_enabled = Arc::new(AtomicBool::new(false));
         let monitor_gain = Arc::new(AtomicU32::new(MONITOR_DEFAULT_GAIN.to_bits()));
         let input_sample_rate = Arc::new(AtomicU32::new(0));
@@ -258,10 +253,7 @@ impl AudioEngine {
         let (command_tx, audio_thread) = if spawn_audio_thread {
             let (command_tx, command_rx) = mpsc::channel::<Command>();
             let ctx = AudioContext {
-                shared:              shared.clone(),
-                settings:            settings.clone(),
-                input_gain:          input_gain.clone(),
-                input_level:         input_level.clone(),
+                links:               links.clone(),
                 monitor_enabled:     monitor_enabled.clone(),
                 monitor_gain:        monitor_gain.clone(),
                 input_sample_rate:   input_sample_rate.clone(),
@@ -280,10 +272,7 @@ impl AudioEngine {
         };
 
         Self {
-            shared,
-            settings,
-            input_gain,
-            input_level,
+            links,
             monitor_enabled,
             monitor_gain,
             input_sample_rate,
@@ -300,11 +289,11 @@ impl AudioEngine {
     }
 
     pub fn status(&self) -> AudioStatus {
-        self.shared.lock().unwrap().status.clone()
+        self.links.shared.lock().unwrap().status.clone()
     }
 
     pub fn reading(&self) -> Option<TunerReading> {
-        self.shared.lock().unwrap().reading.clone()
+        self.links.shared.lock().unwrap().reading.clone()
     }
 
     /// The melody line's recent history: every bank frame newer than `after`,
@@ -319,11 +308,11 @@ impl AudioEngine {
     /// (half of them at 30 fps). Like every consumer of the bank, the caller must be
     /// calling [`Self::request_resonator`] or the history simply stops growing.
     pub fn melody_since(&self, after: Option<u64>) -> Vec<MelodyFrame> {
-        self.shared.lock().unwrap().melody_since(after)
+        self.links.shared.lock().unwrap().melody_since(after)
     }
 
     pub fn resonator_reading(&self) -> Option<ResonatorReading> {
-        let g = self.shared.lock().unwrap();
+        let g = self.links.shared.lock().unwrap();
         (!g.resonator_spectrum.is_empty()).then(|| {
             ResonatorReading {
                 spectrum:    g.resonator_spectrum.clone(),
@@ -334,19 +323,19 @@ impl AudioEngine {
     }
 
     pub fn analysis_settings(&self) -> AnalysisSettings {
-        self.settings.lock().unwrap().clone()
+        self.links.settings.lock().unwrap().clone()
     }
 
     pub fn set_analysis_settings(&self, settings: AnalysisSettings) {
-        *self.settings.lock().unwrap() = settings.sanitized();
+        *self.links.settings.lock().unwrap() = settings.sanitized();
     }
 
     pub fn input_gain(&self) -> f32 {
-        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+        f32::from_bits(self.links.input_gain.load(Ordering::Relaxed))
     }
 
     pub fn set_input_gain(&self, gain: f32) {
-        self.input_gain.store(
+        self.links.input_gain.store(
             gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN).to_bits(),
             Ordering::Relaxed,
         );
@@ -357,11 +346,12 @@ impl AudioEngine {
     }
 
     pub fn input_level(&self) -> f32 {
-        f32::from_bits(self.input_level.load(Ordering::Relaxed))
+        f32::from_bits(self.links.input_level.load(Ordering::Relaxed))
     }
 
     pub fn input_waveform(&self) -> Vec<f32> {
-        self.shared
+        self.links
+            .shared
             .lock()
             .unwrap()
             .input_waveform
@@ -724,10 +714,8 @@ fn run_command(
 
 // Всё, что нужно audio-треду (клоны атомиков/мутексов).
 struct AudioContext {
-    shared:              Arc<Mutex<SharedState>>,
-    settings:            Arc<Mutex<AnalysisSettings>>,
-    input_gain:          Arc<AtomicU32>,
-    input_level:         Arc<AtomicU32>,
+    // Клон связей `AudioEngine::links`; каждый воркер получает свой клон его же.
+    links:               PipelineLinks,
     monitor_enabled:     Arc<AtomicBool>,
     monitor_gain:        Arc<AtomicU32>,
     input_sample_rate:   Arc<AtomicU32>,
@@ -745,16 +733,16 @@ impl AudioContext {
         // Единственная воронка всех отказов аудио-треда ⇒ единственное место, где
         // нужен лог: на Android причина иначе не наблюдаема вообще (см. `audio_alog`).
         audio_alog(&format!("audio error: {msg}"));
-        self.shared.lock().unwrap().status = AudioStatus::Error(msg.to_owned());
+        self.links.shared.lock().unwrap().status = AudioStatus::Error(msg.to_owned());
     }
 
     fn reset_shared_for_test_tone(&self) {
         self.reset_shared_state();
-        self.input_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.links.input_level.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     fn reset_shared_state(&self) {
-        self.shared.lock().unwrap().reset();
+        self.links.shared.lock().unwrap().reset();
     }
 
     fn play_test_note(&self, midi: PNote) {
@@ -763,12 +751,11 @@ impl AudioContext {
         let clamped = (midi.as_u8() as usize).clamp(NOTE_BUCKET_MIN_MIDI, NOTE_BUCKET_MAX_MIDI);
         let midi = PNote::new(clamped as u8).unwrap();
         self.reset_shared_for_test_tone();
-        let shared = self.shared.clone();
-        let settings = self.settings.clone();
-        let input_level = self.input_level.clone();
+        let links = self.links.clone();
 
         thread::spawn(move || {
-            if let Err(message) = play_test_note_thread(midi, shared.clone(), settings, input_level) {
+            let shared = links.shared.clone();
+            if let Err(message) = play_test_note_thread(midi, links) {
                 set_shared_error(&shared, &message);
             }
         });
@@ -902,7 +889,12 @@ impl AudioContext {
             recorder:  Some(self.recorder.tap(recorder_prod)),
         };
 
-        let input = ActiveInput::Pulse(build_pulse_input(id, sample_rate, fanout, self.shared.clone())?);
+        let input = ActiveInput::Pulse(build_pulse_input(
+            id,
+            sample_rate,
+            fanout,
+            self.links.shared.clone(),
+        )?);
 
         let (output_stream, output_rate) = self.start_monitor_output(sample_rate, monitor_cons);
         let analysis = self.start_analysis_worker(sample_rate, analysis_cons);
@@ -957,7 +949,7 @@ impl AudioContext {
         start_worker(
             analysis_cons,
             WorkerPipeline::Analysis(AnalysisPipeline::new(sample_rate)),
-            self.pipeline_links(),
+            self.links.clone(),
         )
     }
 
@@ -972,18 +964,8 @@ impl AudioContext {
                 pipeline: ResonatorPipeline::new(sample_rate),
                 wanted:   self.resonator_wanted.clone(),
             },
-            self.pipeline_links(),
+            self.links.clone(),
         )
-    }
-
-    /// Те же объекты, что видит UI через `AudioEngine`, — клон набора для воркера.
-    fn pipeline_links(&self) -> PipelineLinks {
-        PipelineLinks {
-            shared:      self.shared.clone(),
-            settings:    self.settings.clone(),
-            input_gain:  self.input_gain.clone(),
-            input_level: self.input_level.clone(),
-        }
     }
 
     /// Общий хвост всех трёх путей захвата ⇒ единственная точка, где виден факт
