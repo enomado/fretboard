@@ -678,11 +678,11 @@ impl App {
         let settings = self.audio.analysis_settings();
         let style = settings.accidental;
         let bank = settings.resonator.bank_range();
-        let width = ui.available_width();
+        let gutters = Gutters::for_screen(ui.ctx());
+        let width = gutters.roll_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
         // Named for TalkBack, and for the phone shell's tests to find the roll by.
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Pitch roll"));
-        let gutters = Gutters::for_screen(ui.ctx());
         self.pitch_roll
             .interact(ui, &resp, pianoroll::plot_rect(rect, gutters), bank);
         let painter = ui.painter_at(rect);

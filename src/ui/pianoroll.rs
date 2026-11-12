@@ -176,6 +176,10 @@ const RIGHT_LABEL_W: f32 = 44.0;
 const COMPACT_LABEL_W: f32 = 30.0;
 /// Gap between a row's name and the plot's left edge.
 const NAME_PAD: f32 = 3.0;
+/// The narrowest plot a roll is ever laid out with — see [`Gutters::roll_width`]. A
+/// floor for "has a time axis at all", not a comfortable size: a few seconds still read
+/// as columns, and a drag still has pixels to move through.
+const MIN_PLOT_W: f32 = 64.0;
 
 /// What a roll's rect spends on label gutters beside the plot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +216,18 @@ impl Gutters {
             Self::NamesAndMeter => RIGHT_LABEL_W,
             Self::Names => 0.0,
         }
+    }
+
+    /// How wide a roll is given `available` width in its `ui`: all of it, but never so
+    /// little that the plot between the gutters is narrower than `MIN_PLOT_W` (64 px).
+    ///
+    /// Without the floor a pane dragged narrower than the gutters (egui_tiles shrinks a
+    /// pane to 32 px) handed [`plot_rect`] an inverted rect, and every `… / plot.width()`
+    /// in the panels' gestures divided by zero or flipped sign — a drag at exactly zero
+    /// width turned the take roll's time window into NaN for good. The overflow is the
+    /// pane's `ScrollArea` to scroll, as for any other wide content.
+    pub fn roll_width(self, available: f32) -> f32 {
+        available.max(self.left_w() + self.right_w() + MIN_PLOT_W)
     }
 
     /// Where a row's name ends — right-aligned against the plot, [`NAME_PAD`] off it on

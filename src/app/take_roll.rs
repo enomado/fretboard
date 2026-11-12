@@ -547,19 +547,16 @@ impl LoadedTake {
     /// so the answer never passes through an eye looking at the detector's output. See
     /// [`crate::app::take_marks`].
     ///
-    /// A zero-length mark is dropped rather than stored. Two clicks in the same place is
-    /// how a mis-click looks, not how a note does; and an empty interval would match
-    /// nothing in Ф3's scoring while still sitting in the file looking like evidence.
+    /// A zero-length mark is dropped rather than stored — [`NoteMark::new`] says why.
     fn mark_click(&mut self, t: f64, marking: Marking) {
         let t = t.clamp(0.0, self.seconds as f64);
         let Some(start) = self.draft.take() else {
             self.draft = Some(t);
             return;
         };
-        let mark = NoteMark::new(start, t, marking.declared, marking.against);
-        if mark.seconds() <= 0.0 {
+        let Some(mark) = NoteMark::new(start, t, marking.declared, marking.against) else {
             return; // a mis-click, not a note
-        }
+        };
         self.marks.push(mark);
         // Re-frame now, not on the next batch of frames: a finished take publishes
         // nothing ever again, so `update` would never run and a mark declared outside
@@ -621,7 +618,7 @@ impl LoadedTake {
             if y < plot.top() || y > plot.bottom() {
                 continue; // scrolled out of the pitch window
             }
-            let (x0, x1) = (x_of_t(mark.interval.start), x_of_t(mark.interval.end));
+            let (x0, x1) = (x_of_t(mark.interval().start), x_of_t(mark.interval().end));
             if x1 < plot.left() || x0 > plot.right() {
                 continue; // scrolled out of the time window
             }
@@ -1232,14 +1229,14 @@ impl App {
             return;
         };
 
-        let width = ui.available_width();
+        let gutters = Gutters::for_screen(ui.ctx());
+        let width = gutters.roll_width(ui.available_width());
         let height = roll_height(ui, PLOT_HEIGHT);
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
         // Named for TalkBack, and for the phone shell's tests to find the roll by.
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Take roll"));
         // The plot is inset from `rect` by the label gutters, and the pointer has to be
         // read against the plot, not the widget — see `pianoroll::plot_rect`.
-        let gutters = Gutters::for_screen(ui.ctx());
         let plot = pianoroll::plot_rect(rect, gutters);
         loaded.interact(ui, &resp, plot, bank, marking);
 
@@ -1762,6 +1759,72 @@ mod tests {
     /// mouse, and a finger moves worse. Every frame of such a drag used to carry a
     /// non-zero `drag_delta().y`, so the very first one flipped the framing to manual and
     /// the take went on streaming into a window that no longer grew to hold it.
+    /// A pane dragged narrower than the roll's two label gutters (egui_tiles lets a pane
+    /// shrink to 32 px) used to hand the roll a plot of zero or negative width. Then
+    /// `px_per_second` was 0, the first drag panned by `dx / 0` and the window became
+    /// `inf..inf` → NaN for good: the take could not be shown again without reloading.
+    /// Built like `workspace::pane_ui` — `ScrollArea::both` with the pane's margin —
+    /// because that is where the roll's width really comes from.
+    #[test]
+    fn a_roll_in_a_pane_narrower_than_its_gutters_survives_a_drag() {
+        const NARROW_PANE_W: f32 = 64.0;
+        let mut loaded = take(10.0);
+        play(&mut loaded, 300, Some(69.0));
+        loaded.zoom_about(0.25, 5.0);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(NARROW_PANE_W, PANE_H))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, rig: &mut Rig| {
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    let width = Gutters::NamesAndMeter.roll_width(ui.available_width());
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(width, PLOT_HEIGHT),
+                                        Sense::click_and_drag(),
+                                    );
+                                    rig.plot = pianoroll::plot_rect(rect, Gutters::NamesAndMeter);
+                                    rig.take.interact(ui, &resp, rig.plot, bank(), rig.marking);
+                                });
+                        });
+                },
+                Rig {
+                    take:     loaded,
+                    marking:  None,
+                    offset_y: 0.0,
+                    offset_x: 0.0,
+                    plot:     Rect::ZERO,
+                },
+            );
+        harness.run_steps(3);
+        let plot = harness.state().plot;
+        assert!(
+            plot.width() > 0.0,
+            "the plot must have width to map time onto: {plot:?}"
+        );
+
+        // A drag that starts on the part of the roll the narrow pane shows.
+        let from = egui::pos2(20.0, plot.top() + 40.0);
+        harness.drag_at(from);
+        harness.run_steps(2);
+        for step in 1..=4 {
+            harness.hover_at(from + egui::Vec2::new(5.0 * step as f32, 0.0));
+            harness.run_steps(1);
+        }
+        harness.drop_at(from + egui::Vec2::new(20.0, 0.0));
+        harness.run_steps(2);
+
+        let window = harness.state().take.window.clone();
+        assert!(
+            window.start.is_finite() && window.end.is_finite() && window.start < window.end,
+            "a drag on a narrow roll broke the time window: {window:?}"
+        );
+    }
+
     #[test]
     fn a_sideways_drag_with_a_wobble_scrolls_time_and_keeps_the_auto_framing() {
         let mut loaded = take(10.0);
@@ -2111,9 +2174,9 @@ mod tests {
             "the mark must carry the DECLARED F5, not the A4 the detector drew under it"
         );
         assert!(
-            (marks[0].interval.start - 2.0).abs() < 0.2 && (marks[0].interval.end - 4.0).abs() < 0.2,
+            (marks[0].interval().start - 2.0).abs() < 0.2 && (marks[0].interval().end - 4.0).abs() < 0.2,
             "the mark's time comes from the clicks: {:?}",
-            marks[0].interval
+            marks[0].interval()
         );
         assert!(
             harness.state().take.draft.is_none(),
@@ -2355,12 +2418,15 @@ mod tests {
 
         let mut loaded = take(10.0);
         play(&mut loaded, 400, Some(LINE_MIDI));
-        loaded.marks.push(NoteMark::new(
-            2.0,
-            4.0,
-            Declaration::parse("F5").unwrap(),
-            MarkedAgainst::Evidence,
-        ));
+        loaded.marks.push(
+            NoteMark::new(
+                2.0,
+                4.0,
+                Declaration::parse("F5").unwrap(),
+                MarkedAgainst::Evidence,
+            )
+            .unwrap(),
+        );
         // The framing counts the marks (see `reframe`) — without this the window is
         // 62..76, framed on the detector's A4, and F5 at 77 is off the top edge. That is
         // the bug this test found.

@@ -139,37 +139,76 @@ pub enum MarkedAgainst {
 /// off it. `midi` is not "the pitch we saw" — it is the pitch the player declared
 /// before the detector had an opinion.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "MarkLine")]
 pub struct NoteMark {
     /// When the note sounded, in **take seconds** — 0.0 is the take's first sample.
     ///
     /// Take seconds rather than wall time or sample index: it is the frame the player
     /// reasons in («слип на третьей секунде»), it is what the roll's ruler shows, and
     /// it survives the take being re-analysed by a newer detector at a different
-    /// cadence. Always `start < end`; the constructor is what guarantees it.
-    pub interval: Range<f64>,
+    /// cadence.
+    ///
+    /// Always finite with `start < end`. Private so that [`NoteMark::spanning`] is the
+    /// only way in — for a click pair *and* for a line read back from the file, which
+    /// is hand-editable and must not smuggle in what a click never could.
+    interval:    Range<f64>,
     /// The declared pitch. See [`Declaration`].
-    pub midi:     u8,
+    pub midi:    u8,
     /// See [`MarkedAgainst`].
-    pub against:  MarkedAgainst,
+    pub against: MarkedAgainst,
+}
+
+/// A mark's line in `<take>.marks.jsonl`, before [`NoteMark::spanning`] has judged it.
+/// The same fields as [`NoteMark`], so the written format is the derive's.
+#[derive(Deserialize)]
+struct MarkLine {
+    interval: Range<f64>,
+    midi:     u8,
+    against:  MarkedAgainst,
+}
+
+impl TryFrom<MarkLine> for NoteMark {
+    type Error = &'static str;
+
+    fn try_from(line: MarkLine) -> Result<Self, Self::Error> {
+        NoteMark::spanning(line.interval.start, line.interval.end, line.midi, line.against)
+            .ok_or("a mark needs two distinct finite boundaries")
+    }
 }
 
 impl NoteMark {
-    /// A mark between two clicks, in either order.
-    ///
-    /// The order is normalised here rather than trusted from the gesture: a user is
-    /// perfectly entitled to mark a note's end first and its start second, and an
-    /// inverted `Range` would then be silently empty — the mark would vanish from every
-    /// query without ever being rejected.
-    pub fn new(a: f64, b: f64, declared: Declaration, against: MarkedAgainst) -> Self {
-        Self {
-            interval: a.min(b)..a.max(b),
-            midi: declared.midi(),
-            against,
-        }
+    /// A mark between two clicks, in either order; `None` for a mis-click — see
+    /// [`NoteMark::spanning`].
+    pub fn new(a: f64, b: f64, declared: Declaration, against: MarkedAgainst) -> Option<Self> {
+        Self::spanning(a, b, declared.midi(), against)
     }
 
-    pub fn seconds(&self) -> f64 {
-        self.interval.end - self.interval.start
+    /// The one place the interval invariant is established.
+    ///
+    /// The order is normalised rather than trusted: a user is perfectly entitled to
+    /// mark a note's end first and its start second (and to type a file line that
+    /// way), and an inverted `Range` would then be silently empty — the mark would
+    /// vanish from every query without ever being rejected.
+    ///
+    /// A zero-length mark is **not** a mark: two clicks in the same place is how a
+    /// mis-click looks, not how a note does, and an empty interval would match nothing
+    /// in Ф3's scoring while still sitting in the file looking like evidence. A
+    /// non-finite boundary can only come from a broken file line; it has no place on
+    /// the take's time axis at all.
+    fn spanning(a: f64, b: f64, midi: u8, against: MarkedAgainst) -> Option<Self> {
+        if !(a.is_finite() && b.is_finite()) || a == b {
+            return None;
+        }
+        Some(Self {
+            interval: a.min(b)..a.max(b),
+            midi,
+            against,
+        })
+    }
+
+    /// When the note sounded, in take seconds; finite with `start < end`.
+    pub fn interval(&self) -> &Range<f64> {
+        &self.interval
     }
 }
 
@@ -296,18 +335,22 @@ mod tests {
     #[test]
     fn a_mark_is_normalised_whichever_click_came_first() {
         let f5 = Declaration::parse("F5").unwrap();
-        let forwards = NoteMark::new(1.0, 2.5, f5, MarkedAgainst::Evidence);
-        let backwards = NoteMark::new(2.5, 1.0, f5, MarkedAgainst::Evidence);
-        assert_eq!(forwards.interval, backwards.interval);
+        let forwards = NoteMark::new(1.0, 2.5, f5, MarkedAgainst::Evidence).unwrap();
+        let backwards = NoteMark::new(2.5, 1.0, f5, MarkedAgainst::Evidence).unwrap();
+        assert_eq!(forwards.interval(), backwards.interval());
         assert_eq!(forwards, backwards);
-        assert!((forwards.seconds() - 1.5).abs() < 1e-9);
+        assert_eq!(*forwards.interval(), 1.0..2.5);
+        assert!(
+            NoteMark::new(2.0, 2.0, f5, MarkedAgainst::Evidence).is_none(),
+            "two clicks in one place are a mis-click, not a note"
+        );
     }
 
     /// The mark's pitch is the declaration's, not anything on screen.
     #[test]
     fn a_marks_pitch_comes_from_the_declaration() {
         let declared = Declaration::parse("F5").unwrap();
-        let mark = NoteMark::new(0.0, 1.0, declared, MarkedAgainst::Evidence);
+        let mark = NoteMark::new(0.0, 1.0, declared, MarkedAgainst::Evidence).unwrap();
         assert_eq!(mark.midi, 77, "F5 — whatever the detector drew at that moment");
     }
 
@@ -332,14 +375,14 @@ mod tests {
         let g3 = Declaration::parse("G3").unwrap();
         // Written out of order, on purpose: the file is sorted, not the caller.
         let written = vec![
-            NoteMark::new(3.0, 4.0, f5, MarkedAgainst::TheLineToo),
-            NoteMark::new(1.0, 2.0, g3, MarkedAgainst::Evidence),
+            NoteMark::new(3.0, 4.0, f5, MarkedAgainst::TheLineToo).unwrap(),
+            NoteMark::new(1.0, 2.0, g3, MarkedAgainst::Evidence).unwrap(),
         ];
         save_marks(&take, &written).unwrap();
 
         let read = load_marks(&take).unwrap();
         assert_eq!(read.len(), 2);
-        assert_eq!(read[0].interval, 1.0..2.0, "the file reads like the take does");
+        assert_eq!(*read[0].interval(), 1.0..2.0, "the file reads like the take does");
         assert_eq!(read[0].midi, 55);
         assert_eq!(read[1].against, MarkedAgainst::TheLineToo);
 
@@ -370,6 +413,28 @@ mod tests {
         let marks = load_marks(&take).unwrap();
         assert_eq!(marks.len(), 2, "the readable marks must survive the bad line");
         assert_eq!(marks[1].midi, 77);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file is hand-editable, so a line goes through the same gate as a click pair:
+    /// a reversed line is the same mark, an empty one is no mark — never a `Range` the
+    /// roll paints inside-out and the scoring silently matches nothing against.
+    #[test]
+    fn a_file_line_obeys_the_same_interval_invariant_as_a_click() {
+        let dir = std::env::temp_dir().join(format!("fretboard_marks_inv_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let take = dir.join("t.wav");
+        std::fs::write(
+            marks_path(&take),
+            "{\"interval\":{\"start\":4.0,\"end\":3.0},\"midi\":77,\"against\":\"Evidence\"}\n\
+             {\"interval\":{\"start\":5.0,\"end\":5.0},\"midi\":55,\"against\":\"Evidence\"}\n",
+        )
+        .unwrap();
+
+        let marks = load_marks(&take).unwrap();
+        assert_eq!(marks.len(), 1, "the empty line is not a mark: {marks:?}");
+        assert_eq!(*marks[0].interval(), 3.0..4.0, "the reversed line is normalised");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
