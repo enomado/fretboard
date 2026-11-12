@@ -9,14 +9,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{
-    AtomicU32,
-    Ordering,
-};
-use std::sync::{
-    Arc,
-    Mutex,
-};
+use std::sync::atomic::Ordering;
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -31,13 +24,10 @@ use web_time::{
 
 use crate::audio::core::{
     AnalysisPipeline,
+    PipelineLinks,
     ResonatorPipeline,
-    SharedState,
 };
-use crate::audio::types::{
-    AnalysisSettings,
-    ResonatorReading,
-};
+use crate::audio::types::ResonatorReading;
 use crate::audio::worker_proto::{
     FromWorker,
     ToWorker,
@@ -53,10 +43,7 @@ const RESONATOR_PARK_GRACE: Duration = Duration::from_millis(300);
 struct WorkerState {
     // `None` until the first `Init` names the capture sample rate.
     pipelines:          Option<(AnalysisPipeline, ResonatorPipeline)>,
-    shared:             Arc<Mutex<SharedState>>,
-    settings:           Arc<Mutex<AnalysisSettings>>,
-    input_gain:         Arc<AtomicU32>,
-    input_level:        Arc<AtomicU32>,
+    links:              PipelineLinks,
     resonator_deadline: Instant,
     /// `seq` of the last melody frame put on the wire. The worker's own cursor into
     /// `shared.melody_history`, so each snapshot carries only what is new — see
@@ -68,10 +55,8 @@ impl WorkerState {
     fn new() -> Self {
         Self {
             pipelines:          None,
-            shared:             Arc::new(Mutex::new(SharedState::new())),
-            settings:           Arc::new(Mutex::new(AnalysisSettings::default())),
-            input_gain:         Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            input_level:        Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            // Гейн 1.0 до первого `ToWorker::Gain` от главного потока.
+            links:              PipelineLinks::new(1.0),
             resonator_deadline: Instant::now(),
             melody_posted:      None,
         }
@@ -113,28 +98,17 @@ fn handle(
                 AnalysisPipeline::new(sample_rate),
                 ResonatorPipeline::new(sample_rate),
             ));
-            state.shared.lock().unwrap().reset();
+            state.links.shared.lock().unwrap().reset();
         }
         ToWorker::Samples(samples) => {
             let Some((analysis, resonator)) = state.pipelines.as_mut() else {
                 return Ok(());
             };
-            analysis.push_samples(
-                samples.iter().copied(),
-                &state.shared,
-                &state.settings,
-                &state.input_gain,
-                &state.input_level,
-            );
+            let now = Instant::now();
+            analysis.push_samples(samples.iter().copied(), now, &state.links);
             // Resonator gate: only run the expensive bank while the UI is asking.
-            if Instant::now() < state.resonator_deadline {
-                resonator.push_samples(
-                    samples.iter().copied(),
-                    &state.shared,
-                    &state.settings,
-                    &state.input_gain,
-                    &state.input_level,
-                );
+            if now < state.resonator_deadline {
+                resonator.push_samples(samples.iter().copied(), now, &state.links);
             }
             let snapshot = snapshot(state);
             post(scope, &snapshot)?;
@@ -147,10 +121,10 @@ fn handle(
             }
         }
         ToWorker::Settings(settings) => {
-            *state.settings.lock().unwrap() = (*settings).sanitized();
+            *state.links.settings.lock().unwrap() = (*settings).sanitized();
         }
         ToWorker::Gain(gain) => {
-            state.input_gain.store(gain.to_bits(), Ordering::Relaxed);
+            state.links.input_gain.store(gain.to_bits(), Ordering::Relaxed);
         }
         ToWorker::ResonatorWanted(wanted) => {
             state.resonator_deadline = if wanted {
@@ -164,9 +138,9 @@ fn handle(
 }
 
 fn snapshot(state: &WorkerState) -> FromWorker {
-    let level = f32::from_bits(state.input_level.load(Ordering::Relaxed));
+    let level = state.links.input_level();
     let (status, reading, resonator, waveform, melody) = {
-        let shared = state.shared.lock().unwrap();
+        let shared = state.links.shared.lock().unwrap();
         (
             shared.status.clone(),
             shared.reading.clone(),
@@ -182,7 +156,7 @@ fn snapshot(state: &WorkerState) -> FromWorker {
         )
     };
     FromWorker::Snapshot(Box::new(WorkerSnapshot {
-        frontend: state.settings.lock().unwrap().resonator.frontend,
+        frontend: state.links.settings.lock().unwrap().resonator.frontend,
         status,
         reading,
         resonator,

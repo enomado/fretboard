@@ -212,6 +212,48 @@ pub(crate) fn set_shared_error(shared: &Arc<Mutex<SharedState>>, msg: &str) {
     shared.lock().unwrap().status = AudioStatus::Error(msg.to_owned());
 }
 
+/// Связи обоих пайплайнов с остальным движком — одни и те же четыре ручки у
+/// native-воркеров, wasm-воркера и тестового стенда.
+///
+/// - `shared` — снимок для UI: пайплайны в него публикуют.
+/// - `settings` — ручки анализа: читаются (и санитизируются) на каждом пуше.
+/// - `input_gain` — множитель входа (биты `f32`), пишет UI, оба пайплайна умножают на него.
+/// - `input_level` — сглаженный уровень (биты `f32`): пишет [`AnalysisPipeline`],
+///   читает [`ResonatorPipeline`] как гейт тишины мелодической линии.
+///
+/// `Clone` дешёвый (четыре `Arc`): каждый поток держит свою копию тех же объектов.
+#[derive(Clone)]
+pub(crate) struct PipelineLinks {
+    pub(crate) shared:      Arc<Mutex<SharedState>>,
+    pub(crate) settings:    Arc<Mutex<AnalysisSettings>>,
+    pub(crate) input_gain:  Arc<AtomicU32>,
+    pub(crate) input_level: Arc<AtomicU32>,
+}
+
+impl PipelineLinks {
+    /// Свежий набор: пустой снимок, дефолтные настройки, заданный гейн, уровень 0.
+    pub(crate) fn new(input_gain: f32) -> Self {
+        Self {
+            shared:      Arc::new(Mutex::new(SharedState::new())),
+            settings:    Arc::new(Mutex::new(AnalysisSettings::default())),
+            input_gain:  Arc::new(AtomicU32::new(input_gain.to_bits())),
+            input_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        }
+    }
+
+    fn sanitized_settings(&self) -> AnalysisSettings {
+        self.settings.lock().unwrap().clone().sanitized()
+    }
+
+    fn input_gain(&self) -> f32 {
+        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn input_level(&self) -> f32 {
+        f32::from_bits(self.input_level.load(Ordering::Relaxed))
+    }
+}
+
 // ------------------------------------------------------------------
 // Pipelines: чистые функции, ничего аудио-специфичного.
 // ------------------------------------------------------------------
@@ -309,34 +351,22 @@ impl ResonatorPipeline {
         }
     }
 
+    /// Feed samples; `now` is the publish gate's clock.
+    ///
+    /// The gate (`update_ms` between publishes) is on the *wall* clock in production —
+    /// see `MelodyFrame::t` — so the engines pass `Instant::now()`. Taking `now` as an
+    /// argument is what lets the test rig drive it off the sample count instead: a rig
+    /// that paced wall time with `thread::sleep` made the publish cadence, and with it
+    /// the frame-counted hysteresis downstream, depend on how far the sleep overslept
+    /// under a loaded test runner.
     pub(crate) fn push_samples(
         &mut self,
         samples: impl IntoIterator<Item = f32>,
-        shared: &Arc<Mutex<SharedState>>,
-        settings: &Arc<Mutex<AnalysisSettings>>,
-        input_gain: &Arc<AtomicU32>,
-        input_level: &Arc<AtomicU32>,
-    ) {
-        self.push_samples_at(samples, Instant::now(), shared, settings, input_gain, input_level);
-    }
-
-    /// [`Self::push_samples`] with the publish gate's clock passed in rather than read.
-    ///
-    /// The gate (`update_ms` between publishes) is on the *wall* clock in production —
-    /// see `MelodyFrame::t`. Taking `now` as an argument is what lets the test rig drive it
-    /// off the sample count instead: a rig that paced wall time with `thread::sleep` made
-    /// the publish cadence, and with it the frame-counted hysteresis downstream, depend on
-    /// how far the sleep overslept under a loaded test runner.
-    pub(crate) fn push_samples_at(
-        &mut self,
-        samples: impl IntoIterator<Item = f32>,
         now: Instant,
-        shared: &Arc<Mutex<SharedState>>,
-        settings: &Arc<Mutex<AnalysisSettings>>,
-        input_gain: &Arc<AtomicU32>,
-        input_level: &Arc<AtomicU32>,
+        links: &PipelineLinks,
     ) {
-        let analysis_settings = settings.lock().unwrap().clone().sanitized();
+        let shared = &links.shared;
+        let analysis_settings = links.sanitized_settings();
         self.sync_settings(&analysis_settings, shared);
 
         let frontend = analysis_settings.resonator.frontend;
@@ -356,7 +386,7 @@ impl ResonatorPipeline {
             }
         }
 
-        let gain = f32::from_bits(input_gain.load(Ordering::Relaxed));
+        let gain = links.input_gain();
         let samples: Vec<f32> = samples.into_iter().map(|sample| sample * gain).collect();
         if let Some(hop_ms) = frontend.hop_ms() {
             let hop = self.sample_rate.samples_in(Duration::from_millis(hop_ms));
@@ -389,7 +419,7 @@ impl ResonatorPipeline {
                         raw: evidence.raw,
                     },
                     analysis_settings.resonator.history,
-                    f32::from_bits(input_level.load(Ordering::Relaxed)),
+                    links.input_level(),
                     self.samples_seen as f64 / self.sample_rate.0 as f64,
                 );
             }
@@ -425,7 +455,7 @@ impl ResonatorPipeline {
         // The level the 40 ms analysis plane last measured. Up to one analysis hop
         // stale, which is exactly what the panels' own gate read before it moved here
         // — same atomic, same staleness, one copy of the rule instead of two.
-        let level = f32::from_bits(input_level.load(Ordering::Relaxed));
+        let level = links.input_level();
         publish_resonator_snapshot(
             shared,
             self.analyzer
@@ -504,30 +534,18 @@ impl AnalysisPipeline {
         }
     }
 
+    /// Feed samples; `now` is the analysis gate's clock, passed in for the same reason
+    /// as in [`ResonatorPipeline::push_samples`].
     pub(crate) fn push_samples(
         &mut self,
         samples: impl IntoIterator<Item = f32>,
-        shared: &Arc<Mutex<SharedState>>,
-        settings: &Arc<Mutex<AnalysisSettings>>,
-        input_gain: &Arc<AtomicU32>,
-        input_level: &Arc<AtomicU32>,
-    ) {
-        self.push_samples_at(samples, Instant::now(), shared, settings, input_gain, input_level);
-    }
-
-    /// [`Self::push_samples`] with the analysis gate's clock passed in rather than read —
-    /// for the same reason as [`ResonatorPipeline::push_samples_at`].
-    pub(crate) fn push_samples_at(
-        &mut self,
-        samples: impl IntoIterator<Item = f32>,
         now: Instant,
-        shared: &Arc<Mutex<SharedState>>,
-        settings: &Arc<Mutex<AnalysisSettings>>,
-        input_gain: &Arc<AtomicU32>,
-        input_level: &Arc<AtomicU32>,
+        links: &PipelineLinks,
     ) {
-        let analysis_settings = settings.lock().unwrap().clone().sanitized();
-        let gain = f32::from_bits(input_gain.load(Ordering::Relaxed));
+        let shared = &links.shared;
+        let input_level = &links.input_level;
+        let analysis_settings = links.sanitized_settings();
+        let gain = links.input_gain();
         let mut recent: Vec<f32> = Vec::new();
 
         // Применяем гейн без хард-клипа: обрезка в signal-path рождает
@@ -899,7 +917,7 @@ mod tests {
             .into_iter()
             .chain([PitchFrontend::Pyin, PitchFrontend::ResonatorBank])
         {
-            rig.settings.lock().unwrap().resonator.frontend = frontend;
+            rig.links.settings.lock().unwrap().resonator.frontend = frontend;
             rig.feed(&tone, sr);
             let frames = rig.melody_since(None);
             assert!(!frames.is_empty());
@@ -936,7 +954,7 @@ mod tests {
             for display_ms in [8, 80] {
                 let mut rig = Rig::new(sr);
                 {
-                    let mut s = rig.settings.lock().unwrap();
+                    let mut s = rig.links.settings.lock().unwrap();
                     s.resonator.frontend = frontend;
                     s.resonator.update_ms = display_ms;
                 }
@@ -961,7 +979,7 @@ mod tests {
         for sr in [SampleRate(44_100), SampleRate(48_000)] {
             let tone = violin_tone(440.0, sr, sr.samples_in(Duration::from_millis(400)));
             let mut rig = Rig::new(sr);
-            rig.settings.lock().unwrap().resonator.frontend = PitchFrontend::SpectralYin;
+            rig.links.settings.lock().unwrap().resonator.frontend = PitchFrontend::SpectralYin;
             rig.feed(&tone, sr);
             let mut yin = spectral_yin::SpectralYin::new(sr);
             let mut checked = 0;
@@ -992,7 +1010,7 @@ mod tests {
                         let mut signal = violin_tone(from, sr, hold);
                         signal.extend(violin_tone(to, sr, sr.samples_in(Duration::from_millis(600))));
                         let mut rig = Rig::new(sr);
-                        rig.settings.lock().unwrap().resonator.frontend = frontend;
+                        rig.links.settings.lock().unwrap().resonator.frontend = frontend;
                         rig.feed(&signal, sr);
                         let frames = rig.melody_since(None);
                         let step = hold as f64 / sr.hz() as f64;
@@ -1037,22 +1055,20 @@ mod tests {
     #[should_panic(expected = "PoisonError")]
     fn a_poisoned_settings_lock_panics_instead_of_using_defaults() {
         let rig = Rig::new(SampleRate(48_000));
-        let settings = rig.settings.clone();
+        let settings = rig.links.settings.clone();
         thread::spawn(move || {
             let _guard = settings.lock().unwrap();
             panic!("writer dies holding the settings guard");
         })
         .join()
         .unwrap_err();
-        assert!(rig.settings.is_poisoned());
+        assert!(rig.links.settings.is_poisoned());
 
         let mut analysis = AnalysisPipeline::new(SampleRate(48_000));
         analysis.push_samples(
             violin_tone(440.0, SampleRate(48_000), 1024),
-            &rig.shared,
-            &rig.settings,
-            &rig.gain,
-            &rig.level,
+            Instant::now(),
+            &rig.links,
         );
     }
 
@@ -1171,7 +1187,7 @@ mod tests {
             .collect();
 
         let mut rig = Rig::new(sr);
-        rig.settings.lock().unwrap().resonator.frontend = PitchFrontend::RtSwipe;
+        rig.links.settings.lock().unwrap().resonator.frontend = PitchFrontend::RtSwipe;
         rig.feed(&samples, sr);
 
         let frames = rig.melody_since(None);
@@ -1201,7 +1217,7 @@ mod tests {
         for frontend in PitchFrontend::ALL {
             let sr = SampleRate(48_000);
             let mut rig = Rig::new(sr);
-            rig.settings.lock().unwrap().resonator.frontend = frontend;
+            rig.links.settings.lock().unwrap().resonator.frontend = frontend;
 
             // Same A4 as the bank twin. RT-SWIPE reads A4 in ~9 ms, so 0.4 s is ample.
             rig.feed(&violin_tone(440.0, sr, (sr.hz() * 0.4) as usize), sr);
@@ -1216,6 +1232,7 @@ mod tests {
             // even while the note is RT-SWIPE's. If this is empty the parallel run is not
             // happening, i.e. picking RT-SWIPE silently killed the spectrum.
             let has_display = rig
+                .links
                 .shared
                 .lock()
                 .unwrap()
@@ -1296,7 +1313,7 @@ mod tests {
             let sr = SampleRate(48_000);
             let mut rig = Rig::new(sr);
             {
-                let mut s = rig.settings.lock().unwrap();
+                let mut s = rig.links.settings.lock().unwrap();
                 s.resonator.frontend = frontend;
                 // The narrowed bank is 36..96 at 8 bins/semitone: neither frontend's grid.
                 s.resonator.min_midi = PNote::new(36).unwrap();
@@ -1449,7 +1466,7 @@ mod tests {
     fn release_ghosts_are_written_after_a_note() {
         let sr = SampleRate(48_000);
         let mut rig = Rig::new(sr);
-        rig.settings.lock().unwrap().resonator.update_ms = 10;
+        rig.links.settings.lock().unwrap().resonator.update_ms = 10;
         rig.feed(&violin_tone(440.0, sr, (sr.hz() * 0.4) as usize), sr);
         rig.feed(&vec![0.0f32; (sr.hz() * 0.7) as usize], sr);
 
@@ -1488,8 +1505,8 @@ mod tests {
             .collect();
         rig.feed(&noise, sr);
 
-        let state = rig.shared.lock().unwrap();
-        let level = f32::from_bits(rig.level.load(Ordering::Relaxed));
+        let state = rig.links.shared.lock().unwrap();
+        let level = rig.links.input_level();
         assert!(
             level < MELODY_LEVEL_GATE,
             "the rig must actually be below the gate"

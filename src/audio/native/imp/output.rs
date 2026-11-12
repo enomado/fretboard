@@ -10,7 +10,10 @@ use std::sync::{
     Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use cpal::traits::{
     DeviceTrait,
@@ -26,6 +29,7 @@ use super::{
 };
 use crate::audio::core::{
     AnalysisPipeline,
+    PipelineLinks,
     SharedState,
 };
 use crate::audio::sample_rate::SampleRate;
@@ -166,17 +170,17 @@ pub(super) fn play_test_note_thread(
         .play()
         .map_err(|e| format!("Failed to start test note output: {e}"))?;
 
-    let input_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    // Тест-нота идёт в анализ мимо ручки «Mic gain»: свой гейн 1.0, остальные связи — движка.
+    let links = PipelineLinks {
+        shared,
+        settings,
+        input_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        input_level,
+    };
     let mut pipeline = AnalysisPipeline::new(sample_rate);
     let chunk_len = sample_rate.samples_in(Duration::from_millis(20)).max(1);
     for chunk in samples.chunks(chunk_len) {
-        pipeline.push_samples(
-            chunk.iter().copied(),
-            &shared,
-            &settings,
-            &input_gain,
-            &input_level,
-        );
+        pipeline.push_samples(chunk.iter().copied(), Instant::now(), &links);
         thread::sleep(sample_rate.duration_of(chunk.len()));
     }
 

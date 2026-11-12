@@ -1,9 +1,9 @@
 //! Spectral YIN, with the fixed 2048-sample analysis window measured in R2.
 //!
 //! References: de Cheveigné and Kawahara (2002), "YIN, a fundamental frequency
-//! estimator for speech and music", https://doi.org/10.1121/1.1458024;
+//! estimator for speech and music", <https://doi.org/10.1121/1.1458024>;
 //! Brossier (2006), "Automatic Annotation of Musical Audio for Interactive
-//! Applications", spectral-domain YIN, https://aubio.org/phd/thesis/brossier06thesis.pdf.
+//! Applications", spectral-domain YIN, <https://aubio.org/phd/thesis/brossier06thesis.pdf>.
 //!
 //! This is the shared native/web calculation, without a temporal decoder. Callers
 //! supply complete windows, oldest sample first; `None` means unvoiced, not an

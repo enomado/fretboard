@@ -436,10 +436,10 @@ fn post_msg(worker: &web_sys::Worker, message: &ToWorker) -> Result<(), String> 
 }
 
 fn post_to(inner: &Inner, message: &ToWorker) {
-    if let Some(worker) = inner.worker.as_ref() {
-        if let Err(message) = post_msg(worker, message) {
-            set_error(inner, message);
-        }
+    if let Some(worker) = inner.worker.as_ref()
+        && let Err(message) = post_msg(worker, message)
+    {
+        set_error(inner, message);
     }
 }
 

@@ -6,12 +6,6 @@
 //! engine that could drift from the first, which is exactly what a benchmark of "what ships"
 //! must not measure.
 
-use std::sync::atomic::AtomicU32;
-use std::sync::{
-    Arc,
-    Mutex,
-};
-
 use web_time::{
     Duration,
     Instant,
@@ -19,24 +13,18 @@ use web_time::{
 
 use crate::audio::core::{
     AnalysisPipeline,
+    PipelineLinks,
     ResonatorPipeline,
-    SharedState,
 };
 use crate::audio::sample_rate::SampleRate;
-use crate::audio::types::{
-    AnalysisSettings,
-    MelodyFrame,
-};
+use crate::audio::types::MelodyFrame;
 
-/// Both pipelines, the shared state between them, the level atomic one writes and the
-/// other reads — what `native`/`wasm` build around a device stream.
+/// Both pipelines and the links between them (shared state, settings, gain, the level
+/// atomic one writes and the other reads) — what `native`/`wasm` build around a device stream.
 pub(crate) struct Rig {
     pub(crate) analysis: AnalysisPipeline,
     pub(crate) resonator: ResonatorPipeline,
-    pub(crate) shared: Arc<Mutex<SharedState>>,
-    pub(crate) settings: Arc<Mutex<AnalysisSettings>>,
-    pub(crate) gain: Arc<AtomicU32>,
-    pub(crate) level: Arc<AtomicU32>,
+    pub(crate) links: PipelineLinks,
     /// The rig's clock: `start` plus the audio fed so far. Stands in for the wall
     /// clock the pipelines' cadence gates read in production.
     start: Instant,
@@ -45,15 +33,12 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new(sample_rate: SampleRate) -> Self {
-        let shared = Arc::new(Mutex::new(SharedState::new()));
-        shared.lock().unwrap().reset();
+        let links = PipelineLinks::new(1.0);
+        links.shared.lock().unwrap().reset();
         Self {
             analysis: AnalysisPipeline::new(sample_rate),
             resonator: ResonatorPipeline::new(sample_rate),
-            shared,
-            settings: Arc::new(Mutex::new(AnalysisSettings::default())),
-            gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            links,
             // After the pipelines are built: the initial analysis is due immediately;
             // the bank keeps its 16 ms head start, as it does live.
             start: Instant::now(),
@@ -82,22 +67,8 @@ impl Rig {
         for c in samples.chunks(Self::chunk(sample_rate)) {
             self.fed += c.len();
             let now = self.start + sample_rate.duration_of(self.fed);
-            self.analysis.push_samples_at(
-                c.iter().copied(),
-                now,
-                &self.shared,
-                &self.settings,
-                &self.gain,
-                &self.level,
-            );
-            self.resonator.push_samples_at(
-                c.iter().copied(),
-                now,
-                &self.shared,
-                &self.settings,
-                &self.gain,
-                &self.level,
-            );
+            self.analysis.push_samples(c.iter().copied(), now, &self.links);
+            self.resonator.push_samples(c.iter().copied(), now, &self.links);
         }
     }
 
@@ -107,12 +78,13 @@ impl Rig {
     }
 
     pub(crate) fn melody_since(&self, after: Option<u64>) -> Vec<MelodyFrame> {
-        self.shared.lock().unwrap().melody_since(after)
+        self.links.shared.lock().unwrap().melody_since(after)
     }
 
     #[cfg(test)]
     pub(crate) fn note_line(&self) -> crate::audio::types::NoteLine {
-        self.shared
+        self.links
+            .shared
             .lock()
             .unwrap()
             .reading

@@ -63,7 +63,7 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
     .map_err(|e| format!("write run.json: {e}"))?;
     let sr = SampleRate(spec.sample_rate);
     let mut rig = Rig::new(sr);
-    *rig.settings.lock().unwrap() = settings.clone();
+    *rig.links.settings.lock().unwrap() = settings.clone();
     let mut writer = BufWriter::new(trajectory);
     let mut diagnostic_writer = BufWriter::new(diagnostics);
     writeln!(

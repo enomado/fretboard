@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool,
@@ -125,6 +126,7 @@ use workers::{
 // exactly the same code. Native owns only capture + threading below.
 use crate::audio::core::{
     AnalysisPipeline,
+    PipelineLinks,
     ResonatorPipeline,
     SharedState,
     set_shared_error,
@@ -559,100 +561,163 @@ fn audio_thread_main(rx: Receiver<Command>, ctx: AudioContext) {
     // тред держит ровно пока дрон играет. Дроп = тишина и освобождение устройства.
     let mut drone_stream: Option<cpal::Stream> = None;
 
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            Command::SwitchInput(id) => {
-                requested_input = id.clone();
-                if let Some(cap) = current.take() {
-                    cap.shutdown();
+    // Канал без границы, но пишут в него только клики и разовые события (восстановление
+    // сессии, выдача разрешения на микрофон) — длина очереди ограничена действиями
+    // пользователя. Дорогое в ней одно — открытие устройства, поэтому всё, что уже
+    // накопилось, забираем пачкой и подряд идущие команды входа сворачиваем в ОДНУ
+    // пересборку (см. `fold_capture_commands`): восстановление шлёт монитор и вход подряд,
+    // пока поток ещё открывает дефолтный, и без свёртки устройство открывалось трижды.
+    while let Ok(first) = rx.recv() {
+        let mut batch: VecDeque<Command> = std::iter::once(first).chain(rx.try_iter()).collect();
+        while let Some(cmd) = batch.pop_front() {
+            if cmd.rebuilds_capture() {
+                let mut run = vec![cmd];
+                while batch.front().is_some_and(Command::rebuilds_capture) {
+                    run.push(batch.pop_front().unwrap());
                 }
-                match ctx.build_capture(id) {
-                    Ok(cap) => current = Some(cap),
-                    Err(msg) => ctx.set_error(&msg),
+                let (target, monitor) = fold_capture_commands(run, &mut requested_input);
+                if let Some(on) = monitor {
+                    ctx.monitor_enabled.store(on, Ordering::Relaxed);
                 }
-            }
-            Command::ReopenInput => {
-                if let Some(cap) = current.take() {
-                    cap.shutdown();
-                }
-                match ctx.build_capture(requested_input.clone()) {
-                    Ok(cap) => current = Some(cap),
-                    Err(msg) => ctx.set_error(&msg),
-                }
-            }
-            Command::SetMonitorEnabled(on) => {
-                ctx.monitor_enabled.store(on, Ordering::Relaxed);
-                // Монитор запускается/останавливается пересозданием capture,
-                // так мы без гонок привязываем output-stream к ring-буферу,
-                // который входной callback наполняет.
-                if let Some(cap) = current.take() {
-                    let id = cap.selected_id.clone();
-                    cap.shutdown();
-                    match ctx.build_capture(id) {
-                        Ok(cap) => current = Some(cap),
-                        Err(msg) => ctx.set_error(&msg),
-                    }
-                }
-            }
-            Command::PlayTestNote(midi) => {
-                ctx.play_test_note(midi);
-            }
-            Command::StartDrone => {
-                // Идемпотентно: если уже играет, оставляем текущий стрим.
-                if drone_stream.is_none() {
-                    match ctx.build_drone_stream() {
-                        Ok(stream) => {
-                            drone_stream = Some(stream);
-                            ctx.drone_playing.store(true, Ordering::Relaxed);
-                        }
-                        Err(msg) => ctx.set_error(&msg),
-                    }
-                }
-            }
-            Command::StopDrone => {
-                drone_stream = None; // дроп стрима = тишина
-                ctx.drone_playing.store(false, Ordering::Relaxed);
-            }
-            Command::StartReplay(path) => {
-                // Живой вход уходит целиком: два источника в одни кольца — это
-                // микрофон, подмешанный в дубль, то есть линия про сигнал,
-                // которого не существовало.
-                if let Some(cap) = current.take() {
-                    cap.shutdown();
-                }
-                match ctx.build_replay_capture(path) {
-                    Ok(cap) => current = Some(cap),
-                    Err(msg) => {
-                        // Дубль не открылся. Сказать об этом надо ИМЕННО в
-                        // статусе реплея (UI ждёт приговор там), а живой вход
-                        // вернуть — иначе неудачный клик оставил бы приложение
-                        // вообще без входа.
-                        ctx.replay.publish(ReplayStatus::Failed(msg));
-                        match ctx.build_capture(ctx.selected_input_id.lock().unwrap().clone()) {
-                            Ok(cap) => current = Some(cap),
-                            Err(msg) => ctx.set_error(&msg),
+                match target {
+                    CaptureTarget::Requested => rebuild_capture(&ctx, &mut current, requested_input.clone()),
+                    // Монитор запускается/останавливается пересозданием capture,
+                    // так мы без гонок привязываем output-stream к ring-буферу,
+                    // который входной callback наполняет. Нет capture — нечего пересобирать.
+                    CaptureTarget::Open => {
+                        if let Some(id) = current.as_ref().map(|cap| cap.selected_id.clone()) {
+                            rebuild_capture(&ctx, &mut current, id);
                         }
                     }
                 }
+                continue;
             }
-            Command::StopReplay => {
-                if let Some(cap) = current.take() {
-                    cap.shutdown();
-                }
-                ctx.replay.publish(ReplayStatus::Idle);
-                // Обратно на то устройство, что было выбрано до реплея:
-                // `build_replay_capture` намеренно не трогал этот выбор.
-                match ctx.build_capture(ctx.selected_input_id.lock().unwrap().clone()) {
-                    Ok(cap) => current = Some(cap),
-                    Err(msg) => ctx.set_error(&msg),
-                }
-            }
+            run_command(cmd, &ctx, &mut current, &mut drone_stream);
         }
     }
 
     drop(drone_stream);
     if let Some(cap) = current.take() {
         cap.shutdown();
+    }
+}
+
+impl Command {
+    /// Команды, исполнение которых — пересборка живого capture (и только она).
+    fn rebuilds_capture(&self) -> bool {
+        matches!(
+            self,
+            Self::SwitchInput(_) | Self::ReopenInput | Self::SetMonitorEnabled(_)
+        )
+    }
+}
+
+/// На каком входе пересобрать capture после свёрнутой серии команд входа.
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureTarget {
+    /// На последнем запрошенном (`requested_input`): в серии был `SwitchInput`/`ReopenInput`.
+    Requested,
+    /// На том, что открыт сейчас: серия только переключала монитор.
+    Open,
+}
+
+/// Свернуть подряд идущие команды входа (`Command::rebuilds_capture`) в одну пересборку.
+///
+/// Итог тот же, что у поочерёдного исполнения, — меняется только число открытий устройства:
+/// последний `SwitchInput` задаёт `requested_input`, последний `SetMonitorEnabled` — флаг
+/// монитора (возвращается, если был), а любой `SwitchInput`/`ReopenInput` в серии делает
+/// целью запрошенный вход: поочерёдно последняя же пересборка шла бы на него, ведь монитор
+/// пересобирает открытый, а открытым к тому моменту был бы именно запрошенный.
+fn fold_capture_commands(
+    run: Vec<Command>,
+    requested_input: &mut Option<String>,
+) -> (CaptureTarget, Option<bool>) {
+    let mut target = CaptureTarget::Open;
+    let mut monitor = None;
+    for cmd in run {
+        match cmd {
+            Command::SwitchInput(id) => {
+                *requested_input = id;
+                target = CaptureTarget::Requested;
+            }
+            Command::ReopenInput => target = CaptureTarget::Requested,
+            Command::SetMonitorEnabled(on) => monitor = Some(on),
+            _ => unreachable!("the caller folds only `Command::rebuilds_capture` runs"),
+        }
+    }
+    (target, monitor)
+}
+
+/// Снять текущий capture и поднять живой вход `id` (`None` — дефолтный).
+/// Не открылся — статус ошибки, capture нет.
+fn rebuild_capture(ctx: &AudioContext, current: &mut Option<ActiveCapture>, id: Option<String>) {
+    if let Some(cap) = current.take() {
+        cap.shutdown();
+    }
+    match ctx.build_capture(id) {
+        Ok(cap) => *current = Some(cap),
+        Err(msg) => ctx.set_error(&msg),
+    }
+}
+
+/// Команда, не трогающая выбор живого входа (дрон, тест-нота, реплей).
+fn run_command(
+    cmd: Command,
+    ctx: &AudioContext,
+    current: &mut Option<ActiveCapture>,
+    drone_stream: &mut Option<cpal::Stream>,
+) {
+    match cmd {
+        Command::SwitchInput(_) | Command::ReopenInput | Command::SetMonitorEnabled(_) => {
+            unreachable!("capture commands are folded by the caller")
+        }
+        Command::PlayTestNote(midi) => {
+            ctx.play_test_note(midi);
+        }
+        Command::StartDrone => {
+            // Идемпотентно: если уже играет, оставляем текущий стрим.
+            if drone_stream.is_none() {
+                match ctx.build_drone_stream() {
+                    Ok(stream) => {
+                        *drone_stream = Some(stream);
+                        ctx.drone_playing.store(true, Ordering::Relaxed);
+                    }
+                    Err(msg) => ctx.set_error(&msg),
+                }
+            }
+        }
+        Command::StopDrone => {
+            *drone_stream = None; // дроп стрима = тишина
+            ctx.drone_playing.store(false, Ordering::Relaxed);
+        }
+        Command::StartReplay(path) => {
+            // Живой вход уходит целиком: два источника в одни кольца — это
+            // микрофон, подмешанный в дубль, то есть линия про сигнал,
+            // которого не существовало.
+            if let Some(cap) = current.take() {
+                cap.shutdown();
+            }
+            match ctx.build_replay_capture(path) {
+                Ok(cap) => *current = Some(cap),
+                Err(msg) => {
+                    // Дубль не открылся. Сказать об этом надо ИМЕННО в
+                    // статусе реплея (UI ждёт приговор там), а живой вход
+                    // вернуть — иначе неудачный клик оставил бы приложение
+                    // вообще без входа.
+                    ctx.replay.publish(ReplayStatus::Failed(msg));
+                    rebuild_capture(ctx, current, ctx.selected_input_id.lock().unwrap().clone());
+                }
+            }
+        }
+        Command::StopReplay => {
+            if let Some(cap) = current.take() {
+                cap.shutdown();
+            }
+            ctx.replay.publish(ReplayStatus::Idle);
+            // Обратно на то устройство, что было выбрано до реплея:
+            // `build_replay_capture` намеренно не трогал этот выбор.
+            rebuild_capture(ctx, current, ctx.selected_input_id.lock().unwrap().clone());
+        }
     }
 }
 
@@ -903,10 +968,7 @@ impl AudioContext {
         start_worker(
             analysis_cons,
             WorkerPipeline::Analysis(AnalysisPipeline::new(sample_rate)),
-            self.shared.clone(),
-            self.settings.clone(),
-            self.input_gain.clone(),
-            self.input_level.clone(),
+            self.pipeline_links(),
         )
     }
 
@@ -921,11 +983,18 @@ impl AudioContext {
                 pipeline: ResonatorPipeline::new(sample_rate),
                 wanted:   self.resonator_wanted.clone(),
             },
-            self.shared.clone(),
-            self.settings.clone(),
-            self.input_gain.clone(),
-            self.input_level.clone(),
+            self.pipeline_links(),
         )
+    }
+
+    /// Те же объекты, что видит UI через `AudioEngine`, — клон набора для воркера.
+    fn pipeline_links(&self) -> PipelineLinks {
+        PipelineLinks {
+            shared:      self.shared.clone(),
+            settings:    self.settings.clone(),
+            input_gain:  self.input_gain.clone(),
+            input_level: self.input_level.clone(),
+        }
     }
 
     /// Общий хвост всех трёх путей захвата ⇒ единственная точка, где виден факт
@@ -1027,6 +1096,49 @@ impl AudioContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Серия команд входа сворачивается в одну пересборку с тем же итогом, что у
+    /// поочерёдного исполнения: последний запрошенный вход, последний флаг монитора.
+    #[test]
+    fn capture_commands_fold_into_one_rebuild_with_the_sequential_outcome() {
+        let id = |s: &str| Some(s.to_owned());
+
+        // Восстановление сессии: монитор и вход подряд — одна пересборка на запрошенном входе.
+        let mut requested = None;
+        let folded = fold_capture_commands(
+            vec![Command::SetMonitorEnabled(true), Command::SwitchInput(id("usb"))],
+            &mut requested,
+        );
+        assert_eq!(folded, (CaptureTarget::Requested, Some(true)));
+        assert_eq!(requested, id("usb"));
+
+        // Повторное открытие после выбора открывает выбранный, а не дефолтный.
+        let folded = fold_capture_commands(
+            vec![Command::SwitchInput(id("a")), Command::ReopenInput],
+            &mut requested,
+        );
+        assert_eq!(folded, (CaptureTarget::Requested, None));
+        assert_eq!(requested, id("a"));
+
+        // Reopen без нового выбора помнит прошлый запрос; последний Switch побеждает.
+        let folded = fold_capture_commands(
+            vec![Command::ReopenInput, Command::SwitchInput(id("b"))],
+            &mut requested,
+        );
+        assert_eq!(folded, (CaptureTarget::Requested, None));
+        assert_eq!(requested, id("b"));
+
+        // Только монитор: пересобрать открытый вход, запрос не трогать, флаг — последний.
+        let folded = fold_capture_commands(
+            vec![
+                Command::SetMonitorEnabled(true),
+                Command::SetMonitorEnabled(false),
+            ],
+            &mut requested,
+        );
+        assert_eq!(folded, (CaptureTarget::Open, Some(false)));
+        assert_eq!(requested, id("b"));
+    }
 
     /// DIAGNOSTIC: does a take, played back through the **public engine API**, put a
     /// line on the melody history?

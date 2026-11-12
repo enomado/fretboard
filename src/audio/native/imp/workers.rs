@@ -5,7 +5,6 @@
 
 use std::sync::atomic::{
     AtomicBool,
-    AtomicU32,
     Ordering,
 };
 use std::sync::{
@@ -34,11 +33,10 @@ use super::{
 };
 use crate::audio::core::{
     AnalysisPipeline,
+    PipelineLinks,
     ResonatorPipeline,
-    SharedState,
 };
 use crate::audio::sample_rate::SampleRate;
-use crate::audio::types::AnalysisSettings;
 
 /// Сон запаркованного резонаторного воркера между сливами кольца.
 const RESONATOR_PARK_SLEEP: Duration = Duration::from_millis(20);
@@ -80,21 +78,11 @@ impl WorkerPipeline {
         }
     }
 
-    fn push_samples(
-        &mut self,
-        samples: impl IntoIterator<Item = f32>,
-        shared: &Arc<Mutex<SharedState>>,
-        settings: &Arc<Mutex<AnalysisSettings>>,
-        input_gain: &Arc<AtomicU32>,
-        input_level: &Arc<AtomicU32>,
-    ) {
+    fn push_samples(&mut self, samples: impl IntoIterator<Item = f32>, links: &PipelineLinks) {
+        let now = Instant::now();
         match self {
-            Self::Analysis(pipeline) => {
-                pipeline.push_samples(samples, shared, settings, input_gain, input_level)
-            }
-            Self::Resonator { pipeline, .. } => {
-                pipeline.push_samples(samples, shared, settings, input_gain, input_level)
-            }
+            Self::Analysis(pipeline) => pipeline.push_samples(samples, now, links),
+            Self::Resonator { pipeline, .. } => pipeline.push_samples(samples, now, links),
         }
     }
 }
@@ -116,10 +104,7 @@ fn pop_batch(cons: &mut SampleConsumer, batch: &mut Vec<f32>) {
 pub(super) fn start_worker(
     mut cons: SampleConsumer,
     mut pipeline: WorkerPipeline,
-    shared: Arc<Mutex<SharedState>>,
-    settings: Arc<Mutex<AnalysisSettings>>,
-    input_gain: Arc<AtomicU32>,
-    input_level: Arc<AtomicU32>,
+    links: PipelineLinks,
 ) -> AnalysisWorker {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -142,7 +127,7 @@ pub(super) fn start_worker(
                 thread::sleep(ANALYSIS_IDLE_SLEEP);
                 continue;
             }
-            pipeline.push_samples(batch.drain(..), &shared, &settings, &input_gain, &input_level);
+            pipeline.push_samples(batch.drain(..), &links);
         }
     });
 

@@ -937,7 +937,7 @@ mod beta_sweep {
                     .map(|s| s.unwrap() as f32 / 32768.0)
                     .collect();
                 let mut rig = Rig::new(sr);
-                rig.settings.lock().unwrap().resonator.frontend = frontend;
+                rig.links.settings.lock().unwrap().resonator.frontend = frontend;
                 let mut cursor = None;
                 let mut verdicts = Vec::new();
                 for part in samples.chunks(Rig::chunk(sr) * 50) {

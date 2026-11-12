@@ -757,7 +757,7 @@ fn bench_melody(
     let (sample_rate, samples) = corpus_audio(audio);
     let mut rig = Rig::new(sample_rate);
     {
-        let mut settings = rig.settings.lock().unwrap();
+        let mut settings = rig.links.settings.lock().unwrap();
         // The line comes out in MIDI against the engine's concert pitch; the annotation is
         // read against ours. A mismatch would cost cents to arithmetic and blame the chain.
         assert_eq!(settings.concert_pitch_hz, CONCERT_PITCH_HZ);
