@@ -234,6 +234,12 @@ measured by the R4 accuracy and latency sweeps in `pitch_benchmark.md`.
 
 `pitch_wav` runs the same two pipelines offline, writing raw/line CSVs
 and the full settings; see `pitch_benchmark.md` for the command and format.
+Its `offline_frequency` column is the take decided again as a whole
+(`melody::decode_tape`: the same emissions and kernel, full Viterbi, no repair layer)
+from a tape whose frames describe the instant they are stamped with
+(`TapeWindows::Centred`: window frontends centred, the bank's stamp moved by its measured
+delay). The live line and its latency are untouched by both — see
+`PLAN_offline_reanalysis_2026-11-27.md` and «О1»/«О2а» in `pitch_benchmark.md`.
 The diagnostic wire field `reference_pitch` and CSV column `reference_frequency`
 are retained for compatibility and always empty/zero. H7 display smoothing remains
 a separate question.

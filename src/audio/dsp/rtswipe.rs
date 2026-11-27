@@ -91,6 +91,22 @@ const PERIODS_PER_WINDOW: f32 = 8.0;
 const MIN_MIDI: f32 = NOTE_BUCKET_MIN_MIDI as f32;
 const BINS_PER_SEMITONE: f32 = SPIRAL_BINS_PER_SEMITONE as f32;
 
+/// Where a frame's eight windows sit against the history.
+///
+/// A choice only a recorded take has: centring needs half of the longest window of
+/// *future*, which a live frame does not have and a re-decoded take does
+/// (`docs/PLAN_offline_reanalysis_2026-11-27.md`, О2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowAlignment {
+    /// Every window ends at the newest sample — RT-SWIPE, the live frame. A candidate is
+    /// late by half of *its own* window, so the delay depends on the pitch.
+    RightAligned,
+    /// Every window is centred on one instant, [`RtSwipe::centred_delay_samples`] before
+    /// the newest sample — Camacho's SWIPE′ as published. All candidates describe the same
+    /// moment, and the frame carries no delay once it is stamped with that moment.
+    Centred,
+}
+
 /// Which rung of the window ladder.
 ///
 /// A newtype because this module carries two index domains at once — rungs (0..8) and grid
@@ -217,20 +233,33 @@ impl RtSwipe {
         slide_in(&mut self.history, samples);
     }
 
-    /// Score the history as it stands: one frame, right-aligned at the newest sample.
+    /// Score the history as it stands: one frame, right-aligned at the newest sample —
+    /// the live frame. See [`Self::frame_aligned`].
+    pub(crate) fn frame(&mut self) -> Option<SalienceFrame> {
+        self.frame_aligned(WindowAlignment::RightAligned)
+    }
+
+    /// Samples between the instant a [`WindowAlignment::Centred`] frame describes and the
+    /// newest sample: half of the longest window, the only place all eight can share a
+    /// centre inside the history.
+    pub(crate) fn centred_delay_samples(&self) -> usize {
+        self.history.len() / 2
+    }
+
+    /// Score the history as it stands, its windows placed by `alignment`.
     ///
     /// `None` only for digital silence across the whole ladder — the same "no column at all"
     /// that [`SalienceFrame::score`] returns `None` for. A frame whose curve is merely
     /// *negative* everywhere is still a frame: whether that means "no pitch" is the melody
     /// decoder's call (`dsp::melody`), in one place, as it is for the bank.
-    pub(crate) fn frame(&mut self) -> Option<SalienceFrame> {
+    pub(crate) fn frame_aligned(&mut self, alignment: WindowAlignment) -> Option<SalienceFrame> {
         // Each rung on its own terms: raw column → √-warp → *its own* spectral norm, all into
         // reused scratch (see the fields). Disjoint field borrows, so no `self` method call in
         // the loop — that would borrow all of `self` and clash with the scratch it writes.
         for i in 0..self.windows.len() {
             fill_column(
                 &self.windows[i],
-                &self.history,
+                window_span(&self.history, self.windows[i].size, alignment),
                 self.sample_rate,
                 self.reference_hz,
                 &mut self.scratch_fft[i],
@@ -341,7 +370,7 @@ impl RtSwipe {
         let mut out = vec![0.0f32; SPIRAL_BIN_COUNT];
         fill_column(
             window,
-            &self.history,
+            window_span(&self.history, window.size, WindowAlignment::RightAligned),
             self.sample_rate,
             self.reference_hz,
             &mut scratch,
@@ -442,7 +471,23 @@ fn blend_weights(windows: &[AnalysisWindow], reference_hz: Hz) -> Vec<Vec<(Windo
         .collect()
 }
 
-/// One rung's **raw** magnitude column into `out`, allocating nothing: window the history into
+/// The `size` samples of `history` a rung reads under `alignment`.
+///
+/// The history is as long as the longest window, so centring every rung on its middle is
+/// the one placement where all eight describe the same instant; the longest rung reads the
+/// same samples either way.
+fn window_span(history: &[f32], size: usize, alignment: WindowAlignment) -> &[f32] {
+    let start = match alignment {
+        // RT-SWIPE's one structural change to SWIPE, and the reason the live delay is N/2
+        // rather than N_max/2.
+        WindowAlignment::RightAligned => history.len() - size,
+        WindowAlignment::Centred => (history.len() - size) / 2,
+    };
+    &history[start..start + size]
+}
+
+/// One rung's **raw** magnitude column into `out`, allocating nothing: window `samples` (the
+/// rung's span of the history, [`window_span`]) into
 /// `scratch.input`, real-FFT it into `scratch.fft_out`, and resample the magnitudes onto the
 /// shared log grid.
 ///
@@ -452,7 +497,7 @@ fn blend_weights(windows: &[AnalysisWindow], reference_hz: Hz) -> Vec<Vec<(Windo
 /// (see [`ColumnScratch::new`]).
 fn fill_column(
     window: &AnalysisWindow,
-    history: &[f32],
+    samples: &[f32],
     sample_rate: SampleRate,
     reference_hz: Hz,
     scratch: &mut ColumnScratch,
@@ -466,10 +511,7 @@ fn fill_column(
         work,
         spectrum,
     } = scratch;
-    // Right-aligned: the window ends at the newest sample. This is RT-SWIPE's one structural
-    // change to SWIPE, and the reason the delay is N/2 rather than N_max/2.
-    let start = history.len() - window.size;
-    for (slot, (sample, taper)) in input.iter_mut().zip(history[start..].iter().zip(&window.taper)) {
+    for (slot, (sample, taper)) in input.iter_mut().zip(samples.iter().zip(&window.taper)) {
         *slot = sample * taper;
     }
     // Real-input FFT: `input` is N reals, `fft_out` the N/2+1 bins DC..Nyquist. About half the
@@ -938,6 +980,61 @@ mod tests {
             println!(
                 "  {name:>12} {hz:>7.1} Hz : {:>6.1} ms",
                 rtswipe.delay_seconds(hz) * 1000.0
+            );
+        }
+    }
+
+    /// О2 of the offline plan: a centred frame, stamped with its centre, has **no delay
+    /// in any register** — the property the take decoder buys with the future it can see.
+    ///
+    /// A note change is fed sample-exactly and each alignment's frames are read every 4 ms.
+    /// The change shows in a centred frame when its centre crosses the step — the two notes
+    /// then fill half of every window each, whatever the window's length. The live frame
+    /// sees it only when the new note fills half of the *candidate's own* window: late by
+    /// about 4 periods, so later the lower the pitch. Remove the centring and the
+    /// low-register case fails by tens of milliseconds.
+    #[test]
+    fn a_centred_frame_times_a_note_change_at_its_centre() {
+        let sample_rate = SampleRate(48_000);
+        let hop = sample_rate.0 as usize / 250;
+        let partials = [1.0, 0.8, 0.6, 0.35, 0.2];
+        println!("\n=== note change, ms after the step, in the frame's own time ===");
+        for (name, from, to) in [("G3->D4", 196.0f32, 293.66f32), ("A4->E5", 440.0, 659.25)] {
+            let target = Hz(to).to_midi(Hz::A4_STANDARD).0;
+            let mut samples = tone(from, sample_rate, 0.6, &partials);
+            let step = samples.len();
+            samples.extend(tone(to, sample_rate, 0.6, &partials));
+            let mut rtswipe = RtSwipe::new(sample_rate, Hz::A4_STANDARD);
+            let centred_delay = rtswipe.centred_delay_samples();
+            // (alignment, samples between the described instant and the newest one, first
+            // described instant on the new note)
+            let mut changes = [
+                (WindowAlignment::RightAligned, 0, None),
+                (WindowAlignment::Centred, centred_delay, None),
+            ];
+            for (k, block) in samples.chunks(hop).enumerate() {
+                rtswipe.process_samples(block);
+                let fed = (k + 1) * hop;
+                for (alignment, delay, change) in &mut changes {
+                    let on_target = rtswipe
+                        .frame_aligned(*alignment)
+                        .and_then(|frame| frame.argmax())
+                        .is_some_and(|(midi, _)| (midi - target).abs() < 0.5);
+                    if change.is_none() && on_target {
+                        *change = Some(fed as f32 - *delay as f32 - step as f32);
+                    }
+                }
+            }
+            let ms = |change: Option<f32>| change.unwrap() * 1000.0 / sample_rate.hz();
+            let (live, centred) = (ms(changes[0].2), ms(changes[1].2));
+            println!("  {name}: right-aligned {live:+.1}  centred {centred:+.1}");
+            assert!(
+                centred.abs() <= 6.0,
+                "{name}: a centred frame placed the change {centred:+.1} ms off its centre"
+            );
+            assert!(
+                live > centred + 6.0,
+                "{name}: the live frame ({live:+.1} ms) should be late by its half-window"
             );
         }
     }

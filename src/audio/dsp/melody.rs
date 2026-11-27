@@ -60,6 +60,8 @@
 //! tempted to re-fuse, the thing to check first is not the weight — it is whether the
 //! anchor is still independent evidence.
 
+use web_time::Duration;
+
 use super::octave_gate::OctaveGate;
 use super::swipe::SalienceFrame;
 use super::trellis::{
@@ -387,10 +389,82 @@ fn frame_emissions(
 /// frame) gave the decoder nothing, which the live decoder takes as the end of a phrase.
 #[derive(Clone, Debug)]
 pub(crate) struct TapeFrame {
-    /// Audio-clock time of the publish, as `MelodyFrame::t`.
+    /// Audio-clock time **the evidence describes**. On an [`TapeWindows::AsHeard`] tape
+    /// that is the publish itself, as `MelodyFrame::t`; on a [`TapeWindows::Centred`] one it
+    /// is the centre of the frontend's window, earlier than the publish that carried it.
     pub(crate) t:        f64,
     pub(crate) frame:    Option<SalienceFrame>,
     pub(crate) frontend: PitchFrontend,
+}
+
+/// Where a recorded take's frames sit in time (О2 of
+/// `docs/PLAN_offline_reanalysis_2026-11-27.md`).
+///
+/// A live frame is stamped when it is published, and its window ends there: the evidence
+/// is about a moment half a window earlier, and for RT-SWIPE about a *different* moment
+/// for every candidate. A take has its future on record, so the tape can carry frames that
+/// describe the instant they are stamped with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TapeWindows {
+    /// Exactly the frames the live decoder was handed, at their publish times. Against the
+    /// live line the only variable is the decision (О1).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the shipped WAV diagnostic records centred; О1's tape is the benchmark's"
+        )
+    )]
+    AsHeard,
+    /// Windows centred on the frame's time: pYIN and Spectral YIN are the same frames
+    /// stamped half a window earlier; RT-SWIPE is scored again with every rung of its
+    /// ladder centred on one instant ([`WindowAlignment::Centred`]). The resonator bank
+    /// has no window to centre; its frames are stamped earlier by its measured delay
+    /// (`core::BANK_TAPE_DELAY`). The sieve's delay has not been measured: as heard.
+    ///
+    /// [`WindowAlignment::Centred`]: crate::audio::dsp::rtswipe::WindowAlignment::Centred
+    Centred,
+}
+
+/// A take being recorded for [`decode_tape`]: which frames it keeps, and the frames.
+#[derive(Clone, Debug)]
+pub(crate) struct MelodyTape {
+    pub(crate) windows: TapeWindows,
+    pub(crate) frames:  Vec<TapeFrame>,
+    /// How far behind the newest sample the latest frame's instant was — the stretch at
+    /// the end of a take that has been heard but has no frame yet. Zero as heard; half a
+    /// window centred, which the recorder owes the tape as trailing silence
+    /// (`test_rig::Rig::take_tape`), the same padding the take's first frames got from the
+    /// empty history.
+    pub(crate) behind:  Duration,
+}
+
+/// The tape frame nearest to `seconds`, for reading a decoded take at another line's
+/// frame times (a centred tape's frames are not the live line's).
+///
+/// `None` outside the tape: before its first frame or after its last by more than the
+/// neighbouring frame spacing — a centred tape ends half a window before the take does,
+/// and its last frame must not be stretched over that tail.
+pub(crate) fn tape_index_at(tape: &[TapeFrame], seconds: f64) -> Option<usize> {
+    let after = tape.partition_point(|entry| entry.t < seconds);
+    match (after.checked_sub(1), (after < tape.len()).then_some(after)) {
+        (Some(before), Some(after)) => {
+            Some(if seconds - tape[before].t <= tape[after].t - seconds {
+                before
+            } else {
+                after
+            })
+        }
+        (Some(last), None) => {
+            let spacing = tape[last].t - tape[last.checked_sub(1)?].t;
+            (seconds - tape[last].t <= spacing / 2.0).then_some(last)
+        }
+        (None, Some(first)) => {
+            let spacing = tape.get(first + 1)?.t - tape[first].t;
+            (tape[first].t - seconds <= spacing / 2.0).then_some(first)
+        }
+        (None, None) => None,
+    }
 }
 
 /// The melody line of a whole recorded take, decided with the take's future in view.
@@ -1042,6 +1116,12 @@ mod beta_sweep {
     /// line and the take decoded again over its whole length ([`decode_tape`]), from **one**
     /// run of the engine — the same frames, so the only variable is the decision.
     ///
+    /// The `Centred` rows are О2а: the same take from a tape with centred windows, read at
+    /// the live line's frame times. ⚠ `RtSwipe Centred` fails the phantom-octave control on
+    /// `g_open_slow_strokes` — six frames of ~99 Hz in the 250 ms pause between two strokes
+    /// (`docs/pitch_benchmark.md`, «О2а»). The control is left as it is: whether that pause
+    /// is part of the note is the player's call, not this test's.
+    ///
     /// Truth is the player's bands (`TAKES`), the first second dropped as everywhere here.
     /// Asserted: on the open-G strokes the offline line shows no more phantom octave than the
     /// live one, and the octave played on purpose in `g_open_real_octave` survives — a
@@ -1050,7 +1130,12 @@ mod beta_sweep {
     #[ignore = "needs testdata/*.wav — run with --ignored --nocapture"]
     fn offline_line_on_the_takes() {
         use crate::audio::test_rig::Rig;
-        for frontend in [PitchFrontend::ResonatorBank, PitchFrontend::RtSwipe] {
+        let mut failures = Vec::new();
+        for (frontend, windows) in [
+            (PitchFrontend::ResonatorBank, TapeWindows::AsHeard),
+            (PitchFrontend::RtSwipe, TapeWindows::AsHeard),
+            (PitchFrontend::RtSwipe, TapeWindows::Centred),
+        ] {
             for Take {
                 name,
                 lo,
@@ -1067,31 +1152,32 @@ mod beta_sweep {
                     .collect();
                 let mut rig = Rig::new(sr);
                 rig.links.settings.lock().unwrap().resonator.frontend = frontend;
-                rig.record_tape();
+                rig.record_tape(windows);
                 let mut cursor = None;
                 let mut live = Vec::new();
+                let mut live_t = Vec::new();
                 for part in samples.chunks(Rig::chunk(sr) * 50) {
                     rig.feed(part, sr);
                     for frame in rig.melody_since(cursor) {
                         cursor = Some(frame.seq);
                         if frame.t >= 1.0 {
                             live.push(frame.pitch.map(|midi| midi.0));
+                            live_t.push(frame.t);
                         }
                     }
                 }
-                let tape = rig.take_tape();
-                let offline: Vec<Option<f32>> = tape
+                let tape = rig.take_tape(sr);
+                let decoded = decode_tape(&tape);
+                // Read at the live line's frame times: a centred tape's own frames sit half
+                // a window earlier.
+                let offline: Vec<Option<f32>> = live_t
                     .iter()
-                    .zip(decode_tape(&tape))
-                    .filter(|(entry, _)| entry.t >= 1.0)
-                    .map(|(_, decoded)| decoded.map(|(midi, _)| midi))
+                    .map(|t| tape_index_at(&tape, *t).and_then(|index| decoded[index].map(|(midi, _)| midi)))
                     .collect();
-                assert_eq!(live.len(), offline.len(), "tape and history disagree on {name}");
                 // `OFFLINE_DIFF=<take>`: where the two lines disagree, as runs of rounded
                 // notes with the level the gate saw — for reading a disagreement off the
                 // take rather than off the totals.
                 if std::env::var("OFFLINE_DIFF").is_ok_and(|v| v == *name) {
-                    let kept: Vec<&TapeFrame> = tape.iter().filter(|e| e.t >= 1.0).collect();
                     let round = |v: Option<f32>| v.map(|m| m.round() as i32);
                     let mut k = 0;
                     while k < live.len() {
@@ -1103,12 +1189,17 @@ mod beta_sweep {
                         if key.0 != key.1 {
                             println!(
                                 "  {:.2}–{:.2}s live {:?} offline {:?} ({} frames, gated-in {})",
-                                kept[start].t,
-                                kept[k - 1].t,
+                                live_t[start],
+                                live_t[k - 1],
                                 key.0,
                                 key.1,
                                 k - start,
-                                kept[start..k].iter().filter(|e| e.frame.is_some()).count()
+                                live_t[start..k]
+                                    .iter()
+                                    .filter(|t| {
+                                        tape_index_at(&tape, **t).is_some_and(|i| tape[i].frame.is_some())
+                                    })
+                                    .count()
                             );
                         }
                     }
@@ -1120,7 +1211,7 @@ mod beta_sweep {
                     let (inside, octave) = tally(verdicts, lo..=hi);
                     octaves[k] = octave;
                     print!(
-                        "{frontend:?} {name} {label:<7} in={inside:.2}% octave={octave:.2}% voiced={:.2}%",
+                        "{frontend:?} {windows:?} {name} {label:<7} in={inside:.2}% octave={octave:.2}% voiced={:.2}%",
                         100.0 * verdicts.iter().flatten().count() as f32 / verdicts.len() as f32
                     );
                     for MustRemain { label, midi } in must_remain {
@@ -1128,20 +1219,23 @@ mod beta_sweep {
                     }
                     println!("  top: {}", top_notes(verdicts));
                 }
-                if name.starts_with("g_open_") && name.ends_with("_strokes") {
-                    assert!(
-                        octaves[1] <= octaves[0],
-                        "offline shows more phantom octave than live on {name}: {octaves:?}"
-                    );
+                if name.starts_with("g_open_") && name.ends_with("_strokes") && octaves[1] > octaves[0] {
+                    failures.push(format!(
+                        "{frontend:?} {windows:?}: offline shows more phantom octave than live on {name}: \
+                         {octaves:?}"
+                    ));
                 }
                 for MustRemain { label, midi } in must_remain {
-                    assert!(
-                        on_note(&offline, *midi) > 0.0,
-                        "offline deleted the played {label} on {name}"
-                    );
+                    if on_note(&offline, *midi) <= 0.0 {
+                        failures.push(format!(
+                            "{frontend:?} {windows:?}: offline deleted the played {label} on {name}"
+                        ));
+                    }
                 }
             }
         }
+        // Every take is measured before any is judged: the table is the diagnosis.
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// H6's final product on the five takes, including the anchor, repair layer and gate.

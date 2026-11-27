@@ -49,7 +49,10 @@ use std::path::{
 };
 
 use crate::audio::dsp::analysis_math::slide_in;
-use crate::audio::dsp::melody::decode_tape;
+use crate::audio::dsp::melody::{
+    TapeWindows,
+    decode_tape,
+};
 use crate::audio::dsp::pyin::PitchTracker;
 use crate::audio::dsp::resonator::ResonatorAnalyzer;
 use crate::audio::dsp::rtswipe::RtSwipe;
@@ -766,12 +769,14 @@ fn bench_melody(
     }
     let mut tallies = vec![Tally::default(); scorings.len()];
 
-    if let MelodyStage::Offline = stage {
-        // The same engine, the same frames — decided again over the whole take. The tape
-        // keeps every frame, so the history cursor below has nothing to add here.
-        rig.record_tape();
+    if let MelodyStage::Offline(windows) = stage {
+        // The same engine — decided again over the whole take, from the live decoder's
+        // frames or their centred counterparts. The tape keeps every frame, so the history
+        // cursor below has nothing to add here. Each frame is scored at the time its
+        // evidence describes (`TapeFrame::t`).
+        rig.record_tape(windows);
         rig.feed(&samples, sample_rate);
-        let tape = rig.take_tape();
+        let tape = rig.take_tape(sample_rate);
         for (entry, estimate) in tape.iter().zip(decode_tape(&tape)) {
             for (tally, scoring) in tallies.iter_mut().zip(scorings) {
                 score_frame(tally, entry.t as f32, annotation, scoring, estimate);
@@ -793,7 +798,7 @@ fn bench_melody(
                 MelodyStage::Line => frame.pitch.map(|midi| (midi.0, 1.0)),
                 MelodyStage::Salience => frame.salience.as_ref().and_then(salience_argmax),
                 MelodyStage::Raw => frame.raw_pitch.map(|m| (m.0, 1.0)),
-                MelodyStage::Offline => unreachable!("scored from the tape above"),
+                MelodyStage::Offline(_) => unreachable!("scored from the tape above"),
             };
             for (tally, scoring) in tallies.iter_mut().zip(scorings) {
                 score_frame(tally, seconds, annotation, scoring, estimate);
@@ -888,8 +893,9 @@ enum MelodyStage {
     Raw,
     /// The whole take decided again with its future in view — `melody::decode_tape` over
     /// the frames the line was decoded from (full Viterbi, no repair layer). Line vs this is
-    /// what the live decoder loses to not seeing ahead.
-    Offline,
+    /// what the live decoder loses to not seeing ahead; with [`TapeWindows::Centred`] also
+    /// what its frames lose to windows that end at the newest sample.
+    Offline(TapeWindows),
 }
 
 /// The highest bin of a salience layer inside the tracked domain (C1..C8, as the decoder
@@ -1557,8 +1563,14 @@ fn melody_rpa_on_corpus() {
         Err(_) | Ok("line") => MelodyStage::Line,
         Ok("salience") => MelodyStage::Salience,
         Ok("raw") => MelodyStage::Raw,
-        Ok("offline") => MelodyStage::Offline,
-        Ok(other) => panic!("PITCH_BENCH_MELODY_STAGE={other:?} — expected line, salience, raw or offline"),
+        Ok("offline") => MelodyStage::Offline(TapeWindows::AsHeard),
+        Ok("offline_centred") => MelodyStage::Offline(TapeWindows::Centred),
+        Ok(other) => {
+            panic!(
+                "PITCH_BENCH_MELODY_STAGE={other:?} — expected line, salience, raw, offline or \
+                 offline_centred"
+            )
+        }
     };
     println!(
         "Frontend beta: {}",

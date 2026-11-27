@@ -11,7 +11,11 @@ use std::io::{
 };
 use std::path::Path;
 
-use super::dsp::melody::decode_tape;
+use super::dsp::melody::{
+    TapeWindows,
+    decode_tape,
+    tape_index_at,
+};
 use super::sample_rate::SampleRate;
 use super::test_rig::Rig;
 use super::types::{
@@ -59,7 +63,8 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
             "samples": samples.len(), "detector": settings.resonator.frontend.key(),
             "settings": settings, "callback_ms": 10,
             "columns": "delivery time in seconds; frequencies in Hz; 0 means unvoiced; \
-                        offline_frequency = the whole file decided again with its future in view",
+                        offline_frequency = the whole file decided again with its future in view, \
+                        from windows centred on the row's time (nearest frame)",
         }),
     )
     .map_err(|e| format!("write run.json: {e}"))?;
@@ -75,7 +80,7 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
     .map_err(|e| format!("write trajectory header: {e}"))?;
     // The whole file is decided again once it has been heard (`melody::decode_tape`), so the
     // frames wait for the end of the feed before anything is written.
-    rig.record_tape();
+    rig.record_tape(TapeWindows::Centred);
     let mut cursor = None;
     let mut frames = Vec::new();
     for part in samples.chunks(Rig::chunk(sr) * 50) {
@@ -85,17 +90,13 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
             frames.push(frame);
         }
     }
-    let tape = rig.take_tape();
-    if tape.len() != frames.len() {
-        return Err(format!(
-            "the decoder was handed {} frames but {} were published",
-            tape.len(),
-            frames.len()
-        ));
-    }
+    let tape = rig.take_tape(sr);
     let offline = decode_tape(&tape);
     let hz = |pitch: Option<Midi>| pitch.map_or(0.0, |m| m.to_hz(settings.concert_pitch_hz).0);
-    for (frame, decided) in frames.iter().zip(&offline) {
+    for frame in &frames {
+        // The tape's frames sit at the centres of their windows, not at the publishes the
+        // rows are stamped with: read the offline line where the row is.
+        let decided = tape_index_at(&tape, frame.t).and_then(|index| offline[index]);
         writeln!(writer, "{:.9},{}", frame.t, hz(frame.pitch))
             .map_err(|e| format!("write pitch CSV: {e}"))?;
         writeln!(

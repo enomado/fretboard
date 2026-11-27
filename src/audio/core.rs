@@ -33,8 +33,10 @@ use crate::audio::dsp::analysis_math::{
     note_bucket_labels,
 };
 use crate::audio::dsp::melody::{
+    MelodyTape,
     MelodyTracker,
     TapeFrame,
+    TapeWindows,
 };
 use crate::audio::dsp::onset::OnsetDetector;
 use crate::audio::dsp::pitch::{
@@ -47,9 +49,13 @@ use crate::audio::dsp::resonator::{
     ResonatorSnapshot,
     ResonatorViewSettings,
 };
-use crate::audio::dsp::rtswipe::RtSwipe;
+use crate::audio::dsp::rtswipe::{
+    RtSwipe,
+    WindowAlignment,
+};
 use crate::audio::dsp::segmenter::NoteSegmenter;
 use crate::audio::dsp::sieve::HarmonicSieve;
+use crate::audio::dsp::spectral_yin;
 use crate::audio::dsp::spectrum::spectrum_bars_for_window;
 use crate::audio::dsp::swipe::SalienceFrame;
 use crate::audio::dsp::window_frontend::WindowFrontend;
@@ -92,6 +98,24 @@ pub(crate) const INPUT_WAVEFORM_HISTORY: usize = 2048;
 /// panels hid that by gating the *result*, but the tracker's state had already
 /// absorbed it. Gating the input instead means silence properly ends the phrase.
 const MELODY_LEVEL_GATE: f32 = 0.02;
+
+/// How far behind the sound a bank frame's evidence runs — what a take recorded with
+/// `TapeWindows::Centred` takes off a bank frame's timestamp. The bank has no window to
+/// centre: its resonators ring up and down, so its frame describes a moment already past.
+///
+/// **Measured, not derived:** the lag at which the offline bank line scores best against
+/// MDB-stem-synth, and the same on two corpora with different registers — violin (14
+/// stems, 87.16 → 88.11 %) and voice (60 stems, 81.61 → 86.61 %), on an 8 ms lag grid
+/// (`docs/pitch_benchmark.md`, «О2а»). One number for every pitch is the coarse form:
+/// the ring-down is constant-Q, so the true delay falls with pitch
+/// (`resonator::tests::bank_latency_probe`: 8–29 ms), but per-stem best lags move the
+/// violin total by about 0.1 point, so the finer form has nothing to win there.
+///
+/// ⚠ A lag-sweep peak is the delay *plus* an envelope bias, not a group delay
+/// (`docs/pitch_benchmark.md`, "A lag-sweep peak is not a group delay"). That is the
+/// right quantity here — it is where the line agrees with the notes — and the wrong one
+/// to quote as the bank's latency.
+const BANK_TAPE_DELAY: Duration = Duration::from_millis(16);
 
 // ------------------------------------------------------------------
 // Данные, которые UI читает через AudioEngine
@@ -149,14 +173,15 @@ pub(crate) struct SharedState {
     /// the one that restarts, because it is about the audio.
     pub(crate) melody_seq:          u64,
     pub(crate) smoothed_frequency:  Option<Hz>,
-    /// Every frame the melody decoder was handed, kept for [`melody::decode_tape`] to decide
+    /// A frame per publish — the one the melody decoder was handed, or its centred
+    /// counterpart (`melody::TapeWindows`) — kept for [`melody::decode_tape`] to decide
     /// the whole take again with its future in view. `None` — and free — unless a caller
     /// asked for it (`test_rig::Rig::record_tape`): the live path never pays for a take it
     /// will not re-decode. Not cleared by [`Self::reset`]; the tape decoder sees the restarted
     /// sample clock and ends the phrase there itself.
     ///
     /// [`melody::decode_tape`]: crate::audio::dsp::melody::decode_tape
-    pub(crate) melody_tape:         Option<Vec<TapeFrame>>,
+    pub(crate) melody_tape:         Option<MelodyTape>,
 }
 
 impl SharedState {
@@ -405,6 +430,15 @@ impl ResonatorPipeline {
             }
         }
 
+        // A take being recorded for the offline decoder may ask for centred windows
+        // (`TapeWindows`). Read once per push; the live path's answer is `None`.
+        let centred_tape = shared
+            .lock()
+            .unwrap()
+            .melody_tape
+            .as_ref()
+            .is_some_and(|tape| tape.windows == TapeWindows::Centred);
+
         let gain = links.input_gain();
         let samples: Vec<f32> = samples.into_iter().map(|sample| sample * gain).collect();
         if let Some(hop_ms) = frontend.hop_ms() {
@@ -436,6 +470,21 @@ impl ResonatorPipeline {
                         frontend,
                         gamma: analysis_settings.resonator.gamma,
                         raw: evidence.raw,
+                        // One window, ending at the newest sample: the same frame *is* the
+                        // centred one for the instant half a window ago.
+                        tape: TapeEvidence::Same {
+                            delay: if centred_tape {
+                                self.sample_rate.duration_of(
+                                    match frontend {
+                                        PitchFrontend::Pyin => analysis_settings.window_size,
+                                        PitchFrontend::SpectralYin => spectral_yin::WINDOW_SAMPLES,
+                                        _ => unreachable!("only window frontends have a fixed hop"),
+                                    } / 2,
+                                )
+                            } else {
+                                Duration::ZERO
+                            },
+                        },
                     },
                     analysis_settings.resonator.history,
                     links.input_level(),
@@ -475,6 +524,26 @@ impl ResonatorPipeline {
         // stale, which is exactly what the panels' own gate read before it moved here
         // — same atomic, same staleness, one copy of the rule instead of two.
         let level = links.input_level();
+        let tape = match frontend {
+            // Eight windows of different lengths: centring them is a different frame, not
+            // a different timestamp, so the tape's is scored separately.
+            PitchFrontend::RtSwipe if centred_tape => {
+                TapeEvidence::Recomputed {
+                    frame: self.rtswipe.frame_aligned(WindowAlignment::Centred),
+                    delay: self.sample_rate.duration_of(self.rtswipe.centred_delay_samples()),
+                }
+            }
+            PitchFrontend::ResonatorBank if centred_tape => {
+                TapeEvidence::Same {
+                    delay: BANK_TAPE_DELAY,
+                }
+            }
+            _ => {
+                TapeEvidence::Same {
+                    delay: Duration::ZERO,
+                }
+            }
+        };
         publish_resonator_snapshot(
             shared,
             self.analyzer
@@ -484,6 +553,7 @@ impl ResonatorPipeline {
                 frontend,
                 gamma: analysis_settings.resonator.gamma,
                 raw: None,
+                tape,
             },
             analysis_settings.resonator.history,
             level,
@@ -785,6 +855,22 @@ struct FrontendFrame {
     /// Display contrast for the salience layer, the same knob the spectrum column gets.
     gamma:    f32,
     raw:      Option<Midi>,
+    /// What a recorded take keeps of this publish — read only while one is being recorded.
+    tape:     TapeEvidence,
+}
+
+/// The frame a recorded take keeps for one publish, and how long before the publish the
+/// moment it describes was (`melody::TapeWindows`). The level gate is the publish's either
+/// way: the level is itself measured over a window that ends at the publish, so it trails
+/// the sound about as far as a centred frame's time does.
+enum TapeEvidence {
+    /// The frame the live decoder is handed. `delay` is zero for a tape recorded as heard.
+    Same { delay: Duration },
+    /// A frame scored for the tape alone (`None`: no evidence in it).
+    Recomputed {
+        frame: Option<SalienceFrame>,
+        delay: Duration,
+    },
 }
 
 fn publish_resonator_snapshot(
@@ -800,6 +886,7 @@ fn publish_resonator_snapshot(
         frontend,
         gamma,
         raw,
+        tape: tape_evidence,
     } = front;
     let mut state = shared.lock().unwrap();
     state.resonator_spectrum = snapshot.spectrum;
@@ -853,11 +940,18 @@ fn publish_resonator_snapshot(
     // `dsp::trellis`.
     let octave_anchor = state.octave_anchor;
     if let Some(tape) = state.melody_tape.as_mut() {
-        tape.push(TapeFrame {
-            t: now_seconds,
-            frame: bank.cloned(),
-            frontend,
-        });
+        let gated_in = level >= MELODY_LEVEL_GATE;
+        let (frame, delay) = match tape_evidence {
+            TapeEvidence::Same { delay } => (bank.cloned(), delay),
+            TapeEvidence::Recomputed { frame, delay } => (frame.filter(|_| gated_in), delay),
+        };
+        tape.behind = delay;
+        let t = now_seconds - delay.as_secs_f64();
+        // A window centred before the take began is mostly the silence the history was
+        // initialised with — not a frame of this take.
+        if t >= 0.0 {
+            tape.frames.push(TapeFrame { t, frame, frontend });
+        }
     }
     let melody_pitch = state.melody.update(bank, octave_anchor, now_seconds, frontend);
     // …and the note the melody line is sounding is cut into written notes right
@@ -931,6 +1025,73 @@ mod tests {
                     / 3.0
             })
             .collect()
+    }
+
+    /// О2 of the offline plan, through the whole engine: a take recorded with centred
+    /// windows and decided by `decode_tape` places a note change **where it was played**,
+    /// for every frontend that has a window to centre — and its frames cover the take from
+    /// its first instant to its last.
+    ///
+    /// As heard, each frontend reports the change late by half its window (pYIN: 64 ms).
+    /// Drop the centring — the timestamp shift, RT-SWIPE's centred frame, or the trailing
+    /// silence `Rig::take_tape` owes the tape — and this fails.
+    #[test]
+    fn a_centred_tape_places_a_note_change_where_it_was_played() {
+        use crate::audio::dsp::melody::decode_tape;
+
+        let sr = SampleRate(48_000);
+        let step = sr.0 as usize * 6 / 10;
+        let (from, to) = (196.0, 293.66);
+        let target = Hz(to).to_midi(Hz::A4_STANDARD).0;
+        let mut take = violin_tone(from, sr, step);
+        take.extend(violin_tone(to, sr, step));
+        let (step_seconds, take_seconds) = (0.6, 1.2);
+        // Seconds after the step at which the decoded take first sits on the new note, and
+        // the tape's first and last frame times.
+        let measure = |frontend: PitchFrontend, windows: TapeWindows| {
+            let mut rig = Rig::new(sr);
+            rig.links.settings.lock().unwrap().resonator.frontend = frontend;
+            rig.record_tape(windows);
+            rig.feed(&take, sr);
+            let tape = rig.take_tape(sr);
+            let change = tape
+                .iter()
+                .zip(decode_tape(&tape))
+                .find(|(_, decided)| decided.is_some_and(|(midi, _)| (midi - target).abs() < 0.5))
+                .map(|(entry, _)| entry.t - step_seconds)
+                .unwrap_or_else(|| panic!("{frontend:?} {windows:?} never reached the new note"));
+            (change, tape.first().unwrap().t, tape.last().unwrap().t)
+        };
+        println!("\n=== G3->D4, seconds after the step, decoded from the tape ===");
+        for (frontend, hop) in [
+            (PitchFrontend::Pyin, 0.040),
+            (PitchFrontend::SpectralYin, 0.016),
+            (PitchFrontend::RtSwipe, 0.020),
+        ] {
+            let (heard, ..) = measure(frontend, TapeWindows::AsHeard);
+            let (centred, first, last) = measure(frontend, TapeWindows::Centred);
+            println!("  {frontend:?}: as heard {heard:+.3}  centred {centred:+.3}");
+            assert!(
+                centred.abs() <= hop,
+                "{frontend:?}: centred frames placed the change {centred:+.3} s from the step"
+            );
+            assert!(
+                heard >= centred + 0.010,
+                "{frontend:?}: as heard ({heard:+.3}) should trail the centred tape ({centred:+.3})"
+            );
+            assert!(
+                (0.0..hop).contains(&first) && last <= take_seconds && last > take_seconds - hop,
+                "{frontend:?}: a centred tape must span the take, got {first:.3}..{last:.3} s"
+            );
+        }
+        // The bank has no window to centre: its tape is the heard one, stamped earlier by
+        // the measured delay.
+        let (heard, ..) = measure(PitchFrontend::ResonatorBank, TapeWindows::AsHeard);
+        let (compensated, ..) = measure(PitchFrontend::ResonatorBank, TapeWindows::Centred);
+        assert!(
+            (heard - compensated - BANK_TAPE_DELAY.as_secs_f64()).abs() < 1e-9,
+            "bank: as heard {heard:+.3}, compensated {compensated:+.3}"
+        );
     }
 
     #[test]
@@ -1297,6 +1458,9 @@ mod tests {
                     frontend,
                     gamma: 0.72,
                     raw: None,
+                    tape: TapeEvidence::Same {
+                        delay: Duration::ZERO,
+                    },
                 },
                 52,
                 1.0,

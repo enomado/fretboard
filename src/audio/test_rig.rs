@@ -16,7 +16,11 @@ use crate::audio::core::{
     PipelineLinks,
     ResonatorPipeline,
 };
-use crate::audio::dsp::melody::TapeFrame;
+use crate::audio::dsp::melody::{
+    MelodyTape,
+    TapeFrame,
+    TapeWindows,
+};
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::types::MelodyFrame;
 
@@ -82,14 +86,35 @@ impl Rig {
         self.links.shared.lock().unwrap().melody_since(after)
     }
 
-    /// Start keeping every frame the melody decoder is handed, for
-    /// [`crate::audio::dsp::melody::decode_tape`]. Call before feeding.
-    pub(crate) fn record_tape(&self) {
-        self.links.shared.lock().unwrap().melody_tape = Some(Vec::new());
+    /// Start keeping a frame per publish for [`crate::audio::dsp::melody::decode_tape`]:
+    /// the live decoder's own, or its centred counterpart — see [`TapeWindows`]. Call
+    /// before feeding.
+    pub(crate) fn record_tape(&self, windows: TapeWindows) {
+        self.links.shared.lock().unwrap().melody_tape = Some(MelodyTape {
+            windows,
+            frames: Vec::new(),
+            behind: Duration::ZERO,
+        });
     }
 
     /// The tape recorded since [`Self::record_tape`], handed over (recording stops).
-    pub(crate) fn take_tape(&self) -> Vec<TapeFrame> {
+    ///
+    /// Call when the take is over: a centred tape's last frame sits half a window before
+    /// the last sample, so the rig first feeds that much silence — the frames it yields
+    /// are the take's last, their windows running past its end exactly as the first
+    /// frames' ran past its start. The live history gets those publishes too; read it
+    /// before this.
+    pub(crate) fn take_tape(&mut self, sample_rate: SampleRate) -> Vec<TapeFrame> {
+        let behind = self
+            .links
+            .shared
+            .lock()
+            .unwrap()
+            .melody_tape
+            .as_ref()
+            .expect("record_tape was not called before feeding")
+            .behind;
+        self.feed(&vec![0.0; sample_rate.samples_in(behind)], sample_rate);
         self.links
             .shared
             .lock()
@@ -97,6 +122,7 @@ impl Rig {
             .melody_tape
             .take()
             .expect("record_tape was not called before feeding")
+            .frames
     }
 
     #[cfg(test)]
