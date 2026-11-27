@@ -257,24 +257,8 @@ impl SalienceDecoder {
     /// frame length measured off the wall, or off a slider, would put a display knob back in
     /// charge of the detector.
     fn decode(&mut self, frame: &SalienceFrame, now_seconds: f64) -> Option<(f32, f32)> {
-        // The trellis decodes the app's pitch domain at the frame's own resolution:
-        // resampling the curve onto some other grid would blur the very peaks the decision is
-        // made from.
-        //
-        // The domain comes from `tracked_bins`, which is C1..C8 **clamped to what this bank
-        // actually reaches** — and taking it from the constants instead was a crash, not a
-        // detail. `ResonatorSettings::max_midi` is a slider (a direct CPU dial), so the curve
-        // is only as long as the user's bank: at the C8 default the last state lands on the
-        // curve's last bin, i.e. it fitted by *exactly nothing*, and a bank ceiling of C6 had
-        // this reading 192 bins past the end. That panics on the audio thread, which kills
-        // the bank worker, which empties the staff and the pitch roll — the report was
-        // "вообще нот нет".
-        let bins = frame.tracked_bins()?;
-        let (lo, hi) = (frame.midi_of_bin(*bins.start()), frame.midi_of_bin(*bins.end()));
-        if hi <= lo {
-            return None; // a bank narrower than one bin of the domain: nothing to decode
-        }
-        let grid = PitchGrid::new(lo, hi, frame.bins_per_semitone());
+        // Grid and domain: see `frame_grid`.
+        let (grid, offset) = frame_grid(frame)?;
         let dt = self
             .last_t
             .map(|last| (now_seconds - last) as f32)
@@ -290,74 +274,217 @@ impl SalienceDecoder {
             self.trellis = Some(PitchTrellis::new(grid, dt));
         }
         let trellis = self.trellis.as_mut().unwrap();
-
-        // Curve bin ↔ trellis state. Both grids are log-linear in MIDI at the same
-        // resolution, so they differ by a constant offset — the octave the waterfall draws
-        // below the app's pitch domain. This is the one arithmetic step where a slip is a
-        // silent transposition rather than a crash, which is why `PitchState` is a newtype
-        // and why the offset is the *same* `tracked_bins` the grid above came from, rather
-        // than a second derivation that has to agree with it.
-        let offset = *bins.start();
-
-        // Emissions: a Gibbs link from salience to likelihood, `exp(β·(s − s_max))`.
-        //
-        // A salience is a *score*, not a probability, so something has to convert one into
-        // the other, and the choice is not free — it sets the exchange rate between "how
-        // much better does this pitch explain the spectrum" and "how much does moving there
-        // cost". Get it wrong and the trellis is either deaf to real notes or blind to junk.
-        //
-        // Exponential, because it is the one link that uses only what SWIPE′'s scale
-        // actually means. That scale is **not** the thesis's: it is normalized against a
-        // 480-resonator C0..C8 column where Camacho used a narrow FFT band, so an absolute
-        // salience here is an invented number and only *comparisons* are assertable (design
-        // §1.4). `exp(β·s)` is shift-invariant — add a constant to the whole curve and every
-        // emission ratio is unchanged — so only differences ever reach the trellis, which is
-        // exactly that rule made structural. Subtracting `s_max` also pins the per-frame
-        // scale at 1, so a hard bow and a soft one produce the same emissions.
-        //
-        // The peak's own breadth is why the link must be *sharpening* rather than linear:
-        // SWIPE′'s h=1 lobe alone spans 71 bins at this grid, so the curve is a broad hump
-        // and its raw values put the right note only a few percent above its neighbours.
-        let mut emissions = Emissions::zeroed(trellis.grid());
-        let mut max_salience = f32::NEG_INFINITY;
-        for state in 0..trellis.grid().n_pitch() {
-            max_salience = max_salience.max(frame.salience_at(offset + state));
-        }
-        if max_salience <= 0.0 && frame.unvoiced_likelihood().is_none() {
-            // Nothing in C1..C8 looks like a harmonic series at all.
-            return None;
-        }
-        // β is per `BETA_CALIBRATION_DT` of signal; this frame covers `dt` of it.
-        let nats_per_salience = self.beta * dt / BETA_CALIBRATION_DT;
-        for state in 0..trellis.grid().n_pitch() {
-            let salience = frame.salience_at(offset + state);
-            emissions.set_state(
-                PitchState(state),
-                if frame.unvoiced_likelihood().is_some() {
-                    // pYIN already emits probabilities. Temperature 1 at 40 ms
-                    // preserves its likelihood ratios; do not Gibbs-link them again.
-                    salience.max(1e-9).powf(self.beta * dt / 0.040)
-                } else {
-                    ((salience - max_salience) * nats_per_salience).exp()
-                },
-            );
-        }
-        // Voicing is the *level gate's* job, upstream (`core::MELODY_LEVEL_GATE`) — SWIPE′'s
-        // absolute scale is not a confidence and must never be thresholded as one (design
-        // §1.4). Salience frontends decline the unvoiced route; probability frontends
-        // explicitly supply it (pYIN's mass divided over its pitch grid).
-        emissions.set_unvoiced(
-            frame
-                .unvoiced_likelihood()
-                .map(|p| p.max(1e-9).powf(self.beta * dt / 0.040))
-                .unwrap_or(0.0),
-        );
-
+        let emissions = frame_emissions(frame, trellis.grid(), offset, self.beta, dt)?;
         let state = trellis.step(&emissions, dt)?;
         // The decoded bin names the harmonic series; the partials say exactly where it is.
         // Re-read at the bin that *won* — which on an overruled frame is not the argmax's.
         Some(frame.resolve(offset + state.0))
     }
+}
+
+/// The trellis grid a frame is decoded on, and the curve bin of its state 0.
+///
+/// The trellis decodes the app's pitch domain at the frame's own resolution: resampling the
+/// curve onto some other grid would blur the very peaks the decision is made from.
+///
+/// The domain comes from `tracked_bins`, which is C1..C8 **clamped to what this bank actually
+/// reaches** — and taking it from the constants instead was a crash, not a detail.
+/// `ResonatorSettings::max_midi` is a slider (a direct CPU dial), so the curve is only as long
+/// as the user's bank: at the C8 default the last state lands on the curve's last bin, i.e. it
+/// fitted by *exactly nothing*, and a bank ceiling of C6 had this reading 192 bins past the
+/// end. That panics on the audio thread, which kills the bank worker, which empties the staff
+/// and the pitch roll — the report was "вообще нот нет".
+///
+/// Curve bin ↔ trellis state: both grids are log-linear in MIDI at the same resolution, so
+/// they differ by a constant offset — the octave the waterfall draws below the app's pitch
+/// domain. This is the one arithmetic step where a slip is a silent transposition rather than
+/// a crash, which is why `PitchState` is a newtype and why the offset is the *same*
+/// `tracked_bins` the grid came from, rather than a second derivation that has to agree with
+/// it.
+///
+/// `None` for a bank narrower than one bin of the domain: nothing to decode.
+fn frame_grid(frame: &SalienceFrame) -> Option<(PitchGrid, usize)> {
+    let bins = frame.tracked_bins()?;
+    let (lo, hi) = (frame.midi_of_bin(*bins.start()), frame.midi_of_bin(*bins.end()));
+    if hi <= lo {
+        return None;
+    }
+    Some((PitchGrid::new(lo, hi, frame.bins_per_semitone()), *bins.start()))
+}
+
+/// One frame's evidence for the trellis, at exchange rate `beta` over `dt` seconds of signal.
+/// `None` when nothing in the domain looks like a harmonic series at all.
+///
+/// Shared by the live [`SalienceDecoder`] and the take decoder ([`decode_tape`]), so the two
+/// differ only in how they decide — never in what they hear.
+fn frame_emissions(
+    frame: &SalienceFrame,
+    grid: &PitchGrid,
+    offset: usize,
+    beta: f32,
+    dt: f32,
+) -> Option<Emissions> {
+    // Emissions: a Gibbs link from salience to likelihood, `exp(β·(s − s_max))`.
+    //
+    // A salience is a *score*, not a probability, so something has to convert one into
+    // the other, and the choice is not free — it sets the exchange rate between "how
+    // much better does this pitch explain the spectrum" and "how much does moving there
+    // cost". Get it wrong and the trellis is either deaf to real notes or blind to junk.
+    //
+    // Exponential, because it is the one link that uses only what SWIPE′'s scale
+    // actually means. That scale is **not** the thesis's: it is normalized against a
+    // 480-resonator C0..C8 column where Camacho used a narrow FFT band, so an absolute
+    // salience here is an invented number and only *comparisons* are assertable (design
+    // §1.4). `exp(β·s)` is shift-invariant — add a constant to the whole curve and every
+    // emission ratio is unchanged — so only differences ever reach the trellis, which is
+    // exactly that rule made structural. Subtracting `s_max` also pins the per-frame
+    // scale at 1, so a hard bow and a soft one produce the same emissions.
+    //
+    // The peak's own breadth is why the link must be *sharpening* rather than linear:
+    // SWIPE′'s h=1 lobe alone spans 71 bins at this grid, so the curve is a broad hump
+    // and its raw values put the right note only a few percent above its neighbours.
+    let mut emissions = Emissions::zeroed(grid);
+    let mut max_salience = f32::NEG_INFINITY;
+    for state in 0..grid.n_pitch() {
+        max_salience = max_salience.max(frame.salience_at(offset + state));
+    }
+    if max_salience <= 0.0 && frame.unvoiced_likelihood().is_none() {
+        // Nothing in C1..C8 looks like a harmonic series at all.
+        return None;
+    }
+    // β is per `BETA_CALIBRATION_DT` of signal; this frame covers `dt` of it.
+    let nats_per_salience = beta * dt / BETA_CALIBRATION_DT;
+    for state in 0..grid.n_pitch() {
+        let salience = frame.salience_at(offset + state);
+        emissions.set_state(
+            PitchState(state),
+            if frame.unvoiced_likelihood().is_some() {
+                // pYIN already emits probabilities. Temperature 1 at 40 ms
+                // preserves its likelihood ratios; do not Gibbs-link them again.
+                salience.max(1e-9).powf(beta * dt / 0.040)
+            } else {
+                ((salience - max_salience) * nats_per_salience).exp()
+            },
+        );
+    }
+    // Voicing is the *level gate's* job, upstream (`core::MELODY_LEVEL_GATE`) — SWIPE′'s
+    // absolute scale is not a confidence and must never be thresholded as one (design
+    // §1.4). Salience frontends decline the unvoiced route; probability frontends
+    // explicitly supply it (pYIN's mass divided over its pitch grid).
+    emissions.set_unvoiced(
+        frame
+            .unvoiced_likelihood()
+            .map(|p| p.max(1e-9).powf(beta * dt / 0.040))
+            .unwrap_or(0.0),
+    );
+    Some(emissions)
+}
+
+/// One published frame exactly as the melody decoder was handed it — the unit of a
+/// recorded take for [`decode_tape`].
+///
+/// `frame` is the **gated** source: `None` where the level gate (or a missing frontend
+/// frame) gave the decoder nothing, which the live decoder takes as the end of a phrase.
+#[derive(Clone, Debug)]
+pub(crate) struct TapeFrame {
+    /// Audio-clock time of the publish, as `MelodyFrame::t`.
+    pub(crate) t:        f64,
+    pub(crate) frame:    Option<SalienceFrame>,
+    pub(crate) frontend: PitchFrontend,
+}
+
+/// The melody line of a whole recorded take, decided with the take's future in view.
+///
+/// The live line ([`MelodyTracker::update`]) decides each frame greedily and then patches
+/// it with the repair layer; this runs the **full** Viterbi
+/// ([`PitchTrellis::decode_phrase`]) over the same emissions, cut into the same phrases, on
+/// the same kernel. What changes is only the decision: a frame is judged with the frames
+/// after it, so an attack that briefly favours the octave, or a real leap the greedy path
+/// pays for over a few frames, is settled by the evidence around it.
+///
+/// The repair layer is **not** applied. It exists to patch a decision with no model of
+/// time; a path decided over the whole phrase has no such decision left to patch. (The
+/// pYIN frontend skips it live too.)
+///
+/// Phrases split exactly where the live decoder forgets its path: a gated frame, a
+/// frontend switch, a change of grid, and a sample clock that starts over (a new stream).
+/// Returns `(fractional_midi, strength)` per tape frame, `None` where unvoiced or ungated.
+pub(crate) fn decode_tape(tape: &[TapeFrame]) -> Vec<Option<(f32, f32)>> {
+    /// A phrase in progress: its grid, each frame's (tape index, curve offset), and the
+    /// evidence the trellis decodes, in step.
+    struct Phrase {
+        grid:     PitchGrid,
+        frames:   Vec<(usize, usize)>,
+        evidence: Vec<(Emissions, f32)>,
+    }
+
+    fn flush(phrase: &mut Option<Phrase>, tape: &[TapeFrame], out: &mut [Option<(f32, f32)>]) {
+        let Some(Phrase {
+            grid,
+            frames,
+            evidence,
+        }) = phrase.take()
+        else {
+            return;
+        };
+        let path = PitchTrellis::decode_phrase(grid, &evidence);
+        for ((index, offset), state) in frames.iter().zip(path) {
+            let frame = tape[*index]
+                .frame
+                .as_ref()
+                .expect("a phrase only holds gated-in frames");
+            out[*index] = state.map(|s| frame.resolve(offset + s.0));
+        }
+    }
+
+    let mut out = vec![None; tape.len()];
+    let mut phrase: Option<Phrase> = None;
+    // As `SalienceDecoder::last_t`: the last frame that reached the grid, gated-in or not
+    // emitting, measured within a phrase only.
+    let mut last_t: Option<f64> = None;
+    let mut previous: Option<&TapeFrame> = None;
+    for (index, entry) in tape.iter().enumerate() {
+        let restarted = previous.is_some_and(|p| entry.t <= p.t || entry.frontend != p.frontend);
+        previous = Some(entry);
+        if restarted {
+            flush(&mut phrase, tape, &mut out);
+            last_t = None;
+        }
+        let Some(frame) = entry.frame.as_ref() else {
+            flush(&mut phrase, tape, &mut out);
+            last_t = None;
+            continue;
+        };
+        let Some((grid, offset)) = frame_grid(frame) else {
+            continue;
+        };
+        let dt = last_t
+            .map(|last| (entry.t - last) as f32)
+            .filter(|dt| *dt > 0.0)
+            .unwrap_or(NOMINAL_FRAME_DT);
+        last_t = Some(entry.t);
+        if phrase
+            .as_ref()
+            .is_some_and(|p| p.grid.n_pitch() != grid.n_pitch())
+        {
+            flush(&mut phrase, tape, &mut out);
+        }
+        let beta = salience_beta(entry.frontend);
+        let Some(emissions) = frame_emissions(frame, &grid, offset, beta, dt) else {
+            continue;
+        };
+        let current = phrase.get_or_insert_with(|| {
+            Phrase {
+                grid,
+                frames: Vec::new(),
+                evidence: Vec::new(),
+            }
+        });
+        current.frames.push((index, offset));
+        current.evidence.push((emissions, dt));
+    }
+    flush(&mut phrase, tape, &mut out);
+    out
 }
 
 /// pYIN voiced probability below which its octave opinion is not trusted. Under it
@@ -907,6 +1034,112 @@ mod beta_sweep {
                     ms.is_finite() && ms <= 160.0,
                     "sieve octave sr={sr:?} dt={dt}: {ms}ms"
                 );
+            }
+        }
+    }
+
+    /// О1 of `docs/PLAN_offline_reanalysis_2026-11-27.md` on the five real takes: the live
+    /// line and the take decoded again over its whole length ([`decode_tape`]), from **one**
+    /// run of the engine — the same frames, so the only variable is the decision.
+    ///
+    /// Truth is the player's bands (`TAKES`), the first second dropped as everywhere here.
+    /// Asserted: on the open-G strokes the offline line shows no more phantom octave than the
+    /// live one, and the octave played on purpose in `g_open_real_octave` survives — a
+    /// decoder that "fixed" octaves by refusing them would fail there.
+    #[test]
+    #[ignore = "needs testdata/*.wav — run with --ignored --nocapture"]
+    fn offline_line_on_the_takes() {
+        use crate::audio::test_rig::Rig;
+        for frontend in [PitchFrontend::ResonatorBank, PitchFrontend::RtSwipe] {
+            for Take {
+                name,
+                lo,
+                hi,
+                must_remain,
+            } in TAKES
+            {
+                let path = format!("{}/testdata/{name}.wav", env!("CARGO_MANIFEST_DIR"));
+                let mut reader = hound::WavReader::open(path).unwrap();
+                let sr = SampleRate(reader.spec().sample_rate);
+                let samples: Vec<f32> = reader
+                    .samples::<i16>()
+                    .map(|s| s.unwrap() as f32 / 32768.0)
+                    .collect();
+                let mut rig = Rig::new(sr);
+                rig.links.settings.lock().unwrap().resonator.frontend = frontend;
+                rig.record_tape();
+                let mut cursor = None;
+                let mut live = Vec::new();
+                for part in samples.chunks(Rig::chunk(sr) * 50) {
+                    rig.feed(part, sr);
+                    for frame in rig.melody_since(cursor) {
+                        cursor = Some(frame.seq);
+                        if frame.t >= 1.0 {
+                            live.push(frame.pitch.map(|midi| midi.0));
+                        }
+                    }
+                }
+                let tape = rig.take_tape();
+                let offline: Vec<Option<f32>> = tape
+                    .iter()
+                    .zip(decode_tape(&tape))
+                    .filter(|(entry, _)| entry.t >= 1.0)
+                    .map(|(_, decoded)| decoded.map(|(midi, _)| midi))
+                    .collect();
+                assert_eq!(live.len(), offline.len(), "tape and history disagree on {name}");
+                // `OFFLINE_DIFF=<take>`: where the two lines disagree, as runs of rounded
+                // notes with the level the gate saw — for reading a disagreement off the
+                // take rather than off the totals.
+                if std::env::var("OFFLINE_DIFF").is_ok_and(|v| v == *name) {
+                    let kept: Vec<&TapeFrame> = tape.iter().filter(|e| e.t >= 1.0).collect();
+                    let round = |v: Option<f32>| v.map(|m| m.round() as i32);
+                    let mut k = 0;
+                    while k < live.len() {
+                        let key = (round(live[k]), round(offline[k]));
+                        let start = k;
+                        while k < live.len() && (round(live[k]), round(offline[k])) == key {
+                            k += 1;
+                        }
+                        if key.0 != key.1 {
+                            println!(
+                                "  {:.2}–{:.2}s live {:?} offline {:?} ({} frames, gated-in {})",
+                                kept[start].t,
+                                kept[k - 1].t,
+                                key.0,
+                                key.1,
+                                k - start,
+                                kept[start..k].iter().filter(|e| e.frame.is_some()).count()
+                            );
+                        }
+                    }
+                }
+
+                let mut octaves = [0.0f32; 2];
+                for (k, (label, verdicts)) in [("live", &live), ("offline", &offline)].into_iter().enumerate()
+                {
+                    let (inside, octave) = tally(verdicts, lo..=hi);
+                    octaves[k] = octave;
+                    print!(
+                        "{frontend:?} {name} {label:<7} in={inside:.2}% octave={octave:.2}% voiced={:.2}%",
+                        100.0 * verdicts.iter().flatten().count() as f32 / verdicts.len() as f32
+                    );
+                    for MustRemain { label, midi } in must_remain {
+                        print!(" {label}={:.2}%", on_note(verdicts, *midi));
+                    }
+                    println!("  top: {}", top_notes(verdicts));
+                }
+                if name.starts_with("g_open_") && name.ends_with("_strokes") {
+                    assert!(
+                        octaves[1] <= octaves[0],
+                        "offline shows more phantom octave than live on {name}: {octaves:?}"
+                    );
+                }
+                for MustRemain { label, midi } in must_remain {
+                    assert!(
+                        on_note(&offline, *midi) > 0.0,
+                        "offline deleted the played {label} on {name}"
+                    );
+                }
             }
         }
     }

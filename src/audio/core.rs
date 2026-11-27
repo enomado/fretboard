@@ -32,7 +32,10 @@ use crate::audio::dsp::analysis_math::{
     frequency_to_note,
     note_bucket_labels,
 };
-use crate::audio::dsp::melody::MelodyTracker;
+use crate::audio::dsp::melody::{
+    MelodyTracker,
+    TapeFrame,
+};
 use crate::audio::dsp::onset::OnsetDetector;
 use crate::audio::dsp::pitch::{
     HIGHEST_TRACKED_FREQUENCY,
@@ -146,6 +149,14 @@ pub(crate) struct SharedState {
     /// the one that restarts, because it is about the audio.
     pub(crate) melody_seq:          u64,
     pub(crate) smoothed_frequency:  Option<Hz>,
+    /// Every frame the melody decoder was handed, kept for [`melody::decode_tape`] to decide
+    /// the whole take again with its future in view. `None` — and free — unless a caller
+    /// asked for it (`test_rig::Rig::record_tape`): the live path never pays for a take it
+    /// will not re-decode. Not cleared by [`Self::reset`]; the tape decoder sees the restarted
+    /// sample clock and ends the phrase there itself.
+    ///
+    /// [`melody::decode_tape`]: crate::audio::dsp::melody::decode_tape
+    pub(crate) melody_tape:         Option<Vec<TapeFrame>>,
 }
 
 impl SharedState {
@@ -168,6 +179,7 @@ impl SharedState {
             melody_history:      MelodyHistory::default(),
             melody_seq:          0,
             smoothed_frequency:  None,
+            melody_tape:         None,
         }
     }
 
@@ -840,6 +852,13 @@ fn publish_resonator_snapshot(
     // per-frame costs would hand that slider the detector's smoothing — see
     // `dsp::trellis`.
     let octave_anchor = state.octave_anchor;
+    if let Some(tape) = state.melody_tape.as_mut() {
+        tape.push(TapeFrame {
+            t: now_seconds,
+            frame: bank.cloned(),
+            frontend,
+        });
+    }
     let melody_pitch = state.melody.update(bank, octave_anchor, now_seconds, frontend);
     // …and the note the melody line is sounding is cut into written notes right
     // here too, on the sample clock. `None` covers silence and a rejected slip

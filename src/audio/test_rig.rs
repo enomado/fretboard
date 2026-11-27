@@ -16,6 +16,7 @@ use crate::audio::core::{
     PipelineLinks,
     ResonatorPipeline,
 };
+use crate::audio::dsp::melody::TapeFrame;
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::types::MelodyFrame;
 
@@ -79,6 +80,23 @@ impl Rig {
 
     pub(crate) fn melody_since(&self, after: Option<u64>) -> Vec<MelodyFrame> {
         self.links.shared.lock().unwrap().melody_since(after)
+    }
+
+    /// Start keeping every frame the melody decoder is handed, for
+    /// [`crate::audio::dsp::melody::decode_tape`]. Call before feeding.
+    pub(crate) fn record_tape(&self) {
+        self.links.shared.lock().unwrap().melody_tape = Some(Vec::new());
+    }
+
+    /// The tape recorded since [`Self::record_tape`], handed over (recording stops).
+    pub(crate) fn take_tape(&self) -> Vec<TapeFrame> {
+        self.links
+            .shared
+            .lock()
+            .unwrap()
+            .melody_tape
+            .take()
+            .expect("record_tape was not called before feeding")
     }
 
     #[cfg(test)]

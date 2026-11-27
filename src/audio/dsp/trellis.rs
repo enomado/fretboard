@@ -301,6 +301,65 @@ impl PitchTrellis {
     /// **signal** rather than the wall or the renderer. The bank's caller takes it from the
     /// sample count for exactly that reason.
     pub(crate) fn step(&mut self, emissions: &Emissions, dt: f32) -> Option<PitchState> {
+        self.forward(emissions, dt, None);
+        let uv = self.grid.n_pitch();
+        let best_state = self.best_state();
+        (best_state != uv).then_some(PitchState(best_state))
+    }
+
+    /// Index of the best entry of `delta` (`n_pitch` = unvoiced).
+    fn best_state(&self) -> usize {
+        self.delta
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    }
+
+    /// The full Viterbi over one phrase: the most likely **path** through all of `frames`,
+    /// decided with every frame of the phrase in view — the future included.
+    ///
+    /// This is what [`Self::step`] approximates and the live channel cannot afford: the
+    /// greedy decode commits to a frame before the frames after it exist. A recorded take has
+    /// them, so here the forward pass keeps a backpointer per state, and the path is read
+    /// back from the phrase's last frame. Same grid, same kernel, same emissions as the live
+    /// decode — only the decision differs.
+    ///
+    /// Each entry is a frame's emissions and the `dt` it covers (the first one's `dt` only
+    /// cuts a kernel that is never read, as in [`Self::step`]). A phrase is what the live
+    /// decoder would decode without a [`Self::reset`]; the caller splits a take at the same
+    /// boundaries. One `u16` per state per frame — ~1.7 KB a frame on the 841-state grid.
+    pub(crate) fn decode_phrase(grid: PitchGrid, frames: &[(Emissions, f32)]) -> Vec<Option<PitchState>> {
+        let Some((_, first_dt)) = frames.first() else {
+            return Vec::new();
+        };
+        let n_states = grid.n_pitch() + 1;
+        assert!(
+            n_states <= u16::MAX as usize,
+            "{n_states} states do not fit the u16 backpointers"
+        );
+        let mut trellis = Self::new(grid, *first_dt);
+        let mut back = vec![0u16; frames.len() * n_states];
+        for (k, (emissions, dt)) in frames.iter().enumerate() {
+            let row = &mut back[k * n_states..(k + 1) * n_states];
+            trellis.forward(emissions, *dt, Some(row));
+        }
+        let uv = n_states - 1;
+        let mut state = trellis.best_state();
+        let mut path = vec![None; frames.len()];
+        for k in (0..frames.len()).rev() {
+            path[k] = (state != uv).then_some(PitchState(state));
+            state = back[k * n_states + state] as usize;
+        }
+        path
+    }
+
+    /// One forward step of the recursion, shared by the greedy and the full decode.
+    ///
+    /// `back`, when given, receives each state's best predecessor (length `n_pitch + 1`).
+    /// The first frame of a path has none; its row is left as is and never read past.
+    fn forward(&mut self, emissions: &Emissions, dt: f32, mut back: Option<&mut [u16]>) {
         assert_eq!(
             emissions.pitch.len(),
             self.grid.n_pitch(),
@@ -335,32 +394,44 @@ impl PitchTrellis {
             // *across a note gap* track at once, without paying the leap's own cost.
             let log_uv2p = (voicing_switch / n_pitch as f32).ln();
 
-            let max_pitch_delta = self.delta[..n_pitch]
+            let (best_pitch, max_pitch_delta) = self.delta[..n_pitch]
                 .iter()
                 .copied()
-                .fold(f32::NEG_INFINITY, f32::max);
+                .enumerate()
+                .fold((0, f32::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a });
 
             let mut next = vec![f32::NEG_INFINITY; n_pitch + 1];
             for j in 0..n_pitch {
                 let lo = j.saturating_sub(window);
                 let hi = (j + window).min(n_pitch - 1);
                 let mut best = f32::NEG_INFINITY;
+                let mut from = lo;
                 for i in lo..=hi {
                     let offset = i as isize - j as isize + window as isize;
                     let v = self.delta[i] + log_stay_voiced + self.log_kernel[offset as usize];
                     if v > best {
                         best = v;
+                        from = i;
                     }
                 }
                 // …or arrive from unvoiced.
                 let from_uv = self.delta[uv] + log_uv2p;
                 if from_uv > best {
                     best = from_uv;
+                    from = uv;
                 }
                 next[j] = best + log_emit[j];
+                if let Some(back) = back.as_deref_mut() {
+                    back[j] = from as u16;
+                }
             }
             // Unvoiced: stay unvoiced, or the best pitch decides to drop out.
-            next[uv] = (self.delta[uv] + log_uv2uv).max(max_pitch_delta + log_p2uv) + log_emit[uv];
+            let stay_uv = self.delta[uv] + log_uv2uv;
+            let drop_out = max_pitch_delta + log_p2uv;
+            next[uv] = stay_uv.max(drop_out) + log_emit[uv];
+            if let Some(back) = back {
+                back[uv] =(if stay_uv >= drop_out { uv } else { best_pitch }) as u16;
+            }
 
             self.delta = next;
         }
@@ -374,15 +445,6 @@ impl PitchTrellis {
                 *d -= m;
             }
         }
-
-        let best_state = self
-            .delta
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap();
-        (best_state != uv).then_some(PitchState(best_state))
     }
 }
 
@@ -705,6 +767,128 @@ mod tests {
         // argmax wins because there is no path left to hold.
         trellis.reset();
         assert_eq!(trellis.step(&tie, CALIBRATION_DT).unwrap(), a5);
+    }
+
+    /// A phrase as the full decode takes it: `(emissions, dt)` per frame, each frame a
+    /// handful of `(midi, likelihood)` deposits.
+    fn phrase(grid: &PitchGrid, dt: f32, frames: &[&[(f32, f32)]]) -> Vec<(Emissions, f32)> {
+        frames
+            .iter()
+            .map(|deposits| {
+                let mut e = Emissions::zeroed(grid);
+                for (midi, p) in *deposits {
+                    e.set_state(PitchState(grid.bin_of_midi(Midi(*midi)) as usize), *p);
+                }
+                (e, dt)
+            })
+            .collect()
+    }
+
+    /// What the greedy decode says frame by frame over the same phrase.
+    fn greedy(grid: &PitchGrid, frames: &[(Emissions, f32)]) -> Vec<Option<PitchState>> {
+        let mut trellis = PitchTrellis::new(grid.clone(), frames[0].1);
+        frames.iter().map(|(e, dt)| trellis.step(e, *dt)).collect()
+    }
+
+    /// **The point of the full decode.** A real octave leap: the greedy path pays the leap's
+    /// ~9 nats over a few frames and shows the old note meanwhile; the full decode sees the
+    /// evidence after the leap and moves at the very frame it happened.
+    ///
+    /// The greedy half is the control: if it ever followed at once too, this test would
+    /// stop distinguishing anything.
+    #[test]
+    fn the_full_decode_takes_a_real_leap_at_the_frame_it_happened() {
+        let dt = 0.016;
+        let grid = PitchGrid::new(Midi(24.0), Midi(108.0), 8.0);
+        let a4 = PitchState(grid.bin_of_midi(Midi(69.0)) as usize);
+        let a5 = PitchState(grid.bin_of_midi(Midi(81.0)) as usize);
+        let steady: &[(f32, f32)] = &[(69.0, 0.9)];
+        let leapt: &[(f32, f32)] = &[(81.0, 0.9), (69.0, 0.01)];
+        let mut frames = vec![steady; 16];
+        frames.extend(std::iter::repeat_n(leapt, 16));
+        let evidence = phrase(&grid, dt, &frames);
+
+        let full = PitchTrellis::decode_phrase(grid.clone(), &evidence);
+        assert_eq!(full[15], Some(a4), "the note before the leap");
+        assert_eq!(full[16], Some(a5), "the full decode did not move at the leap");
+        assert!(full[16..].iter().all(|s| *s == Some(a5)));
+
+        let live = greedy(&grid, &evidence);
+        let followed = live[16..].iter().position(|s| *s == Some(a5)).unwrap();
+        println!("greedy follows the leap {followed} frames late; full decode 0");
+        assert!(
+            followed > 0,
+            "the greedy decode followed at once — the control no longer controls"
+        );
+    }
+
+    /// The attack case behind the flageolet latch and the phantom octave on a bow change: the
+    /// first frames of a phrase favour the octave by a few percent (the 4–6% tie), then the
+    /// real note sustains. With no path yet, the greedy decode has to show the octave; the
+    /// full decode weighs those frames against everything after them and never leaves the
+    /// note.
+    #[test]
+    fn the_full_decode_does_not_show_an_attack_octave() {
+        let dt = 0.016;
+        let grid = PitchGrid::new(Midi(24.0), Midi(108.0), 8.0);
+        let a4 = PitchState(grid.bin_of_midi(Midi(69.0)) as usize);
+        let a5 = PitchState(grid.bin_of_midi(Midi(81.0)) as usize);
+        let attack: &[(f32, f32)] = &[(81.0, 0.40), (69.0, 0.38)];
+        let sustain: &[(f32, f32)] = &[(69.0, 0.9), (81.0, 0.3)];
+        let mut frames = vec![attack; 3];
+        frames.extend(std::iter::repeat_n(sustain, 30));
+        let evidence = phrase(&grid, dt, &frames);
+
+        let live = greedy(&grid, &evidence);
+        assert_eq!(
+            live[0],
+            Some(a5),
+            "control: the greedy decode shows the attack octave"
+        );
+
+        let full = PitchTrellis::decode_phrase(grid, &evidence);
+        assert!(
+            full.iter().all(|s| *s == Some(a4)),
+            "the full decode showed the attack octave: {full:?}"
+        );
+    }
+
+    /// A lone outlier mid-note moves neither decode — the full one keeps the property the
+    /// greedy one was built for.
+    #[test]
+    fn the_full_decode_holds_through_a_lone_outlier() {
+        let dt = 0.016;
+        let grid = PitchGrid::new(Midi(24.0), Midi(108.0), 8.0);
+        let a4 = PitchState(grid.bin_of_midi(Midi(69.0)) as usize);
+        let steady: &[(f32, f32)] = &[(69.0, 0.9)];
+        let outlier: &[(f32, f32)] = &[(81.0, 0.40), (69.0, 0.38)];
+        let mut frames = vec![steady; 10];
+        frames.push(outlier);
+        frames.extend(std::iter::repeat_n(steady, 10));
+        let evidence = phrase(&grid, dt, &frames);
+        let full = PitchTrellis::decode_phrase(grid, &evidence);
+        assert!(full.iter().all(|s| *s == Some(a4)), "{full:?}");
+    }
+
+    /// Unvoiced frames decode as unvoiced in the full path too, and the path re-enters
+    /// pitch after them.
+    #[test]
+    fn the_full_decode_goes_unvoiced_and_back() {
+        let dt = 0.040;
+        let grid = pyin_grid();
+        let a4 = PitchState(grid.bin_of_midi(Midi(69.0)) as usize);
+        let note: &[(f32, f32)] = &[(69.0, 0.9)];
+        let mut evidence = phrase(&grid, dt, &[note; 5]);
+        for _ in 0..5 {
+            let mut silence = Emissions::zeroed(&grid);
+            silence.set_unvoiced(1.0);
+            evidence.push((silence, dt));
+        }
+        evidence.extend(phrase(&grid, dt, &[note; 5]));
+        let full = PitchTrellis::decode_phrase(grid, &evidence);
+        assert!(full[..5].iter().all(|s| *s == Some(a4)), "{full:?}");
+        assert!(full[5..10].iter().all(Option::is_none), "{full:?}");
+        assert!(full[10..].iter().all(|s| *s == Some(a4)), "{full:?}");
     }
 
     /// Emissions of zero everywhere + unvoiced mass decodes as unvoiced.

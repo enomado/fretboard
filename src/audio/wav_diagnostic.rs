@@ -11,6 +11,7 @@ use std::io::{
 };
 use std::path::Path;
 
+use super::dsp::melody::decode_tape;
 use super::sample_rate::SampleRate;
 use super::test_rig::Rig;
 use super::types::{
@@ -57,7 +58,8 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
             "trajectory": Path::new(csv_name).to_string_lossy(), "diagnostics": diagnostics_name.to_string_lossy(),
             "samples": samples.len(), "detector": settings.resonator.frontend.key(),
             "settings": settings, "callback_ms": 10,
-            "columns": "delivery time in seconds; frequencies in Hz; 0 means unvoiced",
+            "columns": "delivery time in seconds; frequencies in Hz; 0 means unvoiced; \
+                        offline_frequency = the whole file decided again with its future in view",
         }),
     )
     .map_err(|e| format!("write run.json: {e}"))?;
@@ -68,32 +70,48 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
     let mut diagnostic_writer = BufWriter::new(diagnostics);
     writeln!(
         diagnostic_writer,
-        "time,frequency,raw_frequency,reference_frequency,level,detector"
+        "time,frequency,raw_frequency,reference_frequency,level,detector,offline_frequency"
     )
     .map_err(|e| format!("write trajectory header: {e}"))?;
+    // The whole file is decided again once it has been heard (`melody::decode_tape`), so the
+    // frames wait for the end of the feed before anything is written.
+    rig.record_tape();
     let mut cursor = None;
-    let mut count = 0;
+    let mut frames = Vec::new();
     for part in samples.chunks(Rig::chunk(sr) * 50) {
         rig.feed(part, sr);
         for frame in rig.melody_since(cursor) {
             cursor = Some(frame.seq);
-            let hz = |pitch: Option<Midi>| pitch.map_or(0.0, |m| m.to_hz(settings.concert_pitch_hz).0);
-            writeln!(writer, "{:.9},{}", frame.t, hz(frame.pitch))
-                .map_err(|e| format!("write pitch CSV: {e}"))?;
-            writeln!(
-                diagnostic_writer,
-                "{:.9},{},{},{},{},{}",
-                frame.t,
-                hz(frame.pitch),
-                hz(frame.raw_pitch),
-                hz(frame.reference_pitch),
-                frame.level,
-                frame.frontend.key()
-            )
-            .map_err(|e| format!("write trajectory: {e}"))?;
-            count += 1;
+            frames.push(frame);
         }
     }
+    let tape = rig.take_tape();
+    if tape.len() != frames.len() {
+        return Err(format!(
+            "the decoder was handed {} frames but {} were published",
+            tape.len(),
+            frames.len()
+        ));
+    }
+    let offline = decode_tape(&tape);
+    let hz = |pitch: Option<Midi>| pitch.map_or(0.0, |m| m.to_hz(settings.concert_pitch_hz).0);
+    for (frame, decided) in frames.iter().zip(&offline) {
+        writeln!(writer, "{:.9},{}", frame.t, hz(frame.pitch))
+            .map_err(|e| format!("write pitch CSV: {e}"))?;
+        writeln!(
+            diagnostic_writer,
+            "{:.9},{},{},{},{},{},{}",
+            frame.t,
+            hz(frame.pitch),
+            hz(frame.raw_pitch),
+            hz(frame.reference_pitch),
+            frame.level,
+            frame.frontend.key(),
+            hz(decided.map(|(midi, _)| Midi(midi)))
+        )
+        .map_err(|e| format!("write trajectory: {e}"))?;
+    }
+    let count = frames.len();
     writer.flush().map_err(|e| format!("flush trajectory: {e}"))?;
     diagnostic_writer
         .flush()
