@@ -11,13 +11,12 @@ use std::io::{
 };
 use std::path::Path;
 
-use super::dsp::melody::{
-    TapeWindows,
-    decode_tape,
-    tape_index_at,
-};
+use super::dsp::melody::tape_index_at;
 use super::sample_rate::SampleRate;
-use super::test_rig::Rig;
+use super::test_rig::{
+    Reanalysis,
+    Rig,
+};
 use super::types::{
     AnalysisSettings,
     PitchFrontend,
@@ -78,9 +77,6 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
         "time,frequency,raw_frequency,reference_frequency,level,detector,offline_frequency"
     )
     .map_err(|e| format!("write trajectory header: {e}"))?;
-    // The whole file is decided again once it has been heard (`melody::decode_tape`), so the
-    // frames wait for the end of the feed before anything is written.
-    rig.record_tape(TapeWindows::Centred);
     let mut cursor = None;
     let mut frames = Vec::new();
     for part in samples.chunks(Rig::chunk(sr) * 50) {
@@ -90,13 +86,15 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
             frames.push(frame);
         }
     }
-    let tape = rig.take_tape(sr);
-    let offline = decode_tape(&tape);
+    // The WAV export samples the centred line at the live row times. The tape
+    // itself is recorded at the replay cadence, so changing the display
+    // cadence can only change which rows read that same line.
+    let Reanalysis { tape, pitches } = Rig::reanalyse(&samples, sr, settings.clone());
     let hz = |pitch: Option<Midi>| pitch.map_or(0.0, |m| m.to_hz(settings.concert_pitch_hz).0);
     for frame in &frames {
         // The tape's frames sit at the centres of their windows, not at the publishes the
         // rows are stamped with: read the offline line where the row is.
-        let decided = tape_index_at(&tape, frame.t).and_then(|index| offline[index]);
+        let decided = tape_index_at(&tape, frame.t).and_then(|index| pitches[index]);
         writeln!(writer, "{:.9},{}", frame.t, hz(frame.pitch))
             .map_err(|e| format!("write pitch CSV: {e}"))?;
         writeln!(

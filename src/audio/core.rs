@@ -97,7 +97,7 @@ pub(crate) const INPUT_WAVEFORM_HISTORY: usize = 2048;
 /// upstream ran its leap/slip hysteresis on room noise through every rest — the
 /// panels hid that by gating the *result*, but the tracker's state had already
 /// absorbed it. Gating the input instead means silence properly ends the phrase.
-const MELODY_LEVEL_GATE: f32 = 0.02;
+pub(super) const MELODY_LEVEL_GATE: f32 = 0.02;
 
 /// How far behind the sound a bank frame's evidence runs — what a take recorded with
 /// `TapeWindows::Centred` takes off a bank frame's timestamp. The bank has no window to
@@ -711,7 +711,7 @@ impl AnalysisPipeline {
 // ------------------------------------------------------------------
 // Чистые функции анализа (FFT / YIN / резонаторы / метки)
 // ------------------------------------------------------------------
-fn normalized_level(window: &[f32]) -> f32 {
+pub(super) fn normalized_level(window: &[f32]) -> f32 {
     let rms = (window.iter().map(|s| s * s).sum::<f32>() / window.len() as f32).sqrt();
     if rms <= f32::EPSILON {
         return 0.0;
@@ -1037,7 +1037,10 @@ mod tests {
     /// silence `Rig::take_tape` owes the tape — and this fails.
     #[test]
     fn a_centred_tape_places_a_note_change_where_it_was_played() {
-        use crate::audio::dsp::melody::decode_tape;
+        use crate::audio::dsp::melody::{
+            TapeDecode,
+            decode_tape,
+        };
 
         let sr = SampleRate(48_000);
         let step = sr.0 as usize * 6 / 10;
@@ -1056,7 +1059,7 @@ mod tests {
             let tape = rig.take_tape(sr);
             let change = tape
                 .iter()
-                .zip(decode_tape(&tape))
+                .zip(decode_tape(&tape, TapeDecode::Frontend))
                 .find(|(_, decided)| decided.is_some_and(|(midi, _)| (midi - target).abs() < 0.5))
                 .map(|(entry, _)| entry.t - step_seconds)
                 .unwrap_or_else(|| panic!("{frontend:?} {windows:?} never reached the new note"));
@@ -1092,6 +1095,29 @@ mod tests {
             (heard - compensated - BANK_TAPE_DELAY.as_secs_f64()).abs() < 1e-9,
             "bank: as heard {heard:+.3}, compensated {compensated:+.3}"
         );
+    }
+
+    #[test]
+    fn centred_replay_uses_the_same_tape_at_both_display_cadences() {
+        use crate::audio::test_rig::Reanalysis;
+
+        let sr = SampleRate(44_100);
+        let take = violin_tone(196.0, sr, sr.0 as usize / 2);
+        for frontend in [PitchFrontend::ResonatorBank, PitchFrontend::RtSwipe] {
+            let record = |display_ms| {
+                let mut settings = AnalysisSettings::default();
+                settings.resonator.frontend = frontend;
+                settings.resonator.update_ms = display_ms;
+                let Reanalysis { tape, pitches } = Rig::reanalyse(&take, sr, settings);
+                tape.into_iter()
+                    .map(|frame| frame.t)
+                    .zip(pitches)
+                    .collect::<Vec<_>>()
+            };
+            let fast = record(8);
+            assert!(fast.iter().any(|(_, pitch)| pitch.is_some()));
+            assert_eq!(fast, record(80), "{frontend:?}");
+        }
     }
 
     #[test]

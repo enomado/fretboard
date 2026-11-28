@@ -318,7 +318,7 @@ fn frame_grid(frame: &SalienceFrame) -> Option<(PitchGrid, usize)> {
 /// `None` when nothing in the domain looks like a harmonic series at all.
 ///
 /// Shared by the live [`SalienceDecoder`] and the take decoder ([`decode_tape`]), so the two
-/// differ only in how they decide — never in what they hear.
+/// use the same conversion from a frontend frame to likelihood.
 fn frame_emissions(
     frame: &SalienceFrame,
     grid: &PitchGrid,
@@ -467,14 +467,28 @@ pub(crate) fn tape_index_at(tape: &[TapeFrame], seconds: f64) -> Option<usize> {
     }
 }
 
+/// Evidence used by the take decoder. Each guided frontend has its own measured scale.
+pub(crate) enum TapeDecode<'a> {
+    Frontend,
+    BankWithPyin(&'a [TapeFrame]),
+    RtSwipeWithPyin(&'a [TapeFrame]),
+}
+
+// Scales swept on centred tapes (pitch_benchmark.md, О2б). Salience is
+// per 16 ms; the independent pYIN likelihood ratio is per 40 ms.
+const CENTRED_BANK_BETA: f32 = 60.0;
+const CENTRED_BANK_PYIN_WEIGHT: f32 = 1.0;
+const CENTRED_RTSWIPE_BETA: f32 = 30.0;
+const CENTRED_RTSWIPE_PYIN_WEIGHT: f32 = 0.25;
+
 /// The melody line of a whole recorded take, decided with the take's future in view.
 ///
 /// The live line ([`MelodyTracker::update`]) decides each frame greedily and then patches
 /// it with the repair layer; this runs the **full** Viterbi
-/// ([`PitchTrellis::decode_phrase`]) over the same emissions, cut into the same phrases, on
-/// the same kernel. What changes is only the decision: a frame is judged with the frames
-/// after it, so an attack that briefly favours the octave, or a real leap the greedy path
-/// pays for over a few frames, is settled by the evidence around it.
+/// ([`PitchTrellis::decode_phrase`]) with the same transition kernel and frame grid.
+/// The frames after a transient can settle an attack that briefly favours the octave
+/// or a real leap the greedy path pays for over a few frames. A centred salience tape
+/// can also carry independent pYIN probabilities on the same audio clock.
 ///
 /// The repair layer is **not** applied. It exists to patch a decision with no model of
 /// time; a path decided over the whole phrase has no such decision left to patch. (The
@@ -483,7 +497,31 @@ pub(crate) fn tape_index_at(tape: &[TapeFrame], seconds: f64) -> Option<usize> {
 /// Phrases split exactly where the live decoder forgets its path: a gated frame, a
 /// frontend switch, a change of grid, and a sample clock that starts over (a new stream).
 /// Returns `(fractional_midi, strength)` per tape frame, `None` where unvoiced or ungated.
-pub(crate) fn decode_tape(tape: &[TapeFrame]) -> Vec<Option<(f32, f32)>> {
+pub(crate) fn decode_tape(tape: &[TapeFrame], decode: TapeDecode<'_>) -> Vec<Option<(f32, f32)>> {
+    match decode {
+        TapeDecode::BankWithPyin(pyin) => {
+            decode_tape_with_pyin(tape, CENTRED_BANK_BETA, pyin, CENTRED_BANK_PYIN_WEIGHT)
+        }
+        TapeDecode::RtSwipeWithPyin(pyin) => {
+            decode_tape_with_pyin(tape, CENTRED_RTSWIPE_BETA, pyin, CENTRED_RTSWIPE_PYIN_WEIGHT)
+        }
+        TapeDecode::Frontend => decode_tape_with_beta(tape, salience_beta),
+    }
+}
+
+pub(super) fn decode_tape_with_beta(
+    tape: &[TapeFrame],
+    beta_for: impl Fn(PitchFrontend) -> f32,
+) -> Vec<Option<(f32, f32)>> {
+    decode_tape_with_emissions(tape, |entry, frame, grid, offset, dt| {
+        frame_emissions(frame, grid, offset, beta_for(entry.frontend), dt)
+    })
+}
+
+fn decode_tape_with_emissions(
+    tape: &[TapeFrame],
+    evidence_for: impl Fn(&TapeFrame, &SalienceFrame, &PitchGrid, usize, f32) -> Option<Emissions>,
+) -> Vec<Option<(f32, f32)>> {
     /// A phrase in progress: its grid, each frame's (tape index, curve offset), and the
     /// evidence the trellis decodes, in step.
     struct Phrase {
@@ -543,8 +581,7 @@ pub(crate) fn decode_tape(tape: &[TapeFrame]) -> Vec<Option<(f32, f32)>> {
         {
             flush(&mut phrase, tape, &mut out);
         }
-        let beta = salience_beta(entry.frontend);
-        let Some(emissions) = frame_emissions(frame, &grid, offset, beta, dt) else {
+        let Some(emissions) = evidence_for(entry, frame, &grid, offset, dt) else {
             continue;
         };
         let current = phrase.get_or_insert_with(|| {
@@ -559,6 +596,46 @@ pub(crate) fn decode_tape(tape: &[TapeFrame]) -> Vec<Option<(f32, f32)>> {
     }
     flush(&mut phrase, tape, &mut out);
     out
+}
+
+pub(super) fn decode_tape_with_pyin(
+    tape: &[TapeFrame],
+    beta: f32,
+    pyin: &[TapeFrame],
+    weight: f32,
+) -> Vec<Option<(f32, f32)>> {
+    decode_tape_with_emissions(tape, |entry, frame, grid, offset, dt| {
+        let mut emissions = frame_emissions(frame, grid, offset, beta, dt)?;
+        let Some(alt) = tape_index_at(pyin, entry.t).and_then(|i| pyin[i].frame.as_ref()) else {
+            return Some(emissions);
+        };
+        let Some((alt_grid, alt_offset)) = frame_grid(alt) else {
+            return Some(emissions);
+        };
+        let peak = (0..alt_grid.n_pitch())
+            .map(|i| alt.salience_at(alt_offset + i))
+            .fold(f32::NEG_INFINITY, f32::max);
+        // pYIN puts candidates on three adjacent bins. The spectral grid can land
+        // between those bins, so admit support within half a semitone. The uniform
+        // floor leaves some likelihood to hypotheses that the longer window missed.
+        let radius = (0.5 * alt.bins_per_semitone()) as isize;
+        let max_state = alt_grid.n_pitch() as isize - 1;
+        let floor = (alt_grid.n_pitch() as f32).recip();
+        let exponent = weight * dt / 0.040;
+        for i in 0..grid.n_pitch() {
+            let state = PitchState(i);
+            let alt_bin = alt_grid.bin_of_midi(grid.midi_of_state(state)).round() as isize;
+            if !(0..=max_state).contains(&alt_bin) {
+                continue;
+            }
+            let support = ((alt_bin - radius).max(0)..=(alt_bin + radius).min(max_state))
+                .map(|j| alt.salience_at(alt_offset + j as usize))
+                .fold(0.0f32, f32::max);
+            let multiplier = ((support + floor) / (peak + floor)).powf(exponent);
+            emissions.set_state(state, emissions.pitch_likelihoods()[i] * multiplier);
+        }
+        Some(emissions)
+    })
 }
 
 /// pYIN voiced probability below which its octave opinion is not trusted. Under it
@@ -1112,30 +1189,20 @@ mod beta_sweep {
         }
     }
 
-    /// О1 of `docs/PLAN_offline_reanalysis_2026-11-27.md` on the five real takes: the live
-    /// line and the take decoded again over its whole length ([`decode_tape`]), from **one**
-    /// run of the engine — the same frames, so the only variable is the decision.
-    ///
-    /// The `Centred` rows are О2а: the same take from a tape with centred windows, read at
-    /// the live line's frame times. ⚠ `RtSwipe Centred` fails the phantom-octave control on
-    /// `g_open_slow_strokes` — six frames of ~99 Hz in the 250 ms pause between two strokes
-    /// (`docs/pitch_benchmark.md`, «О2а»). The control is left as it is: whether that pause
-    /// is part of the note is the player's call, not this test's.
+    /// О1 (`AsHeard`) and the production centred replay on the five real takes. Both
+    /// offline lines are read at the live line's frame times.
     ///
     /// Truth is the player's bands (`TAKES`), the first second dropped as everywhere here.
-    /// Asserted: on the open-G strokes the offline line shows no more phantom octave than the
-    /// live one, and the octave played on purpose in `g_open_real_octave` survives — a
-    /// decoder that "fixed" octaves by refusing them would fail there.
+    /// The centred line stays inside each player's band at least as often as the live line.
+    /// Both offline lines must pass the open-G phantom-octave control and keep the octave
+    /// played on purpose in `g_open_real_octave`.
     #[test]
     #[ignore = "needs testdata/*.wav — run with --ignored --nocapture"]
     fn offline_line_on_the_takes() {
         use crate::audio::test_rig::Rig;
+        use crate::audio::types::AnalysisSettings;
         let mut failures = Vec::new();
-        for (frontend, windows) in [
-            (PitchFrontend::ResonatorBank, TapeWindows::AsHeard),
-            (PitchFrontend::RtSwipe, TapeWindows::AsHeard),
-            (PitchFrontend::RtSwipe, TapeWindows::Centred),
-        ] {
+        for frontend in [PitchFrontend::ResonatorBank, PitchFrontend::RtSwipe] {
             for Take {
                 name,
                 lo,
@@ -1151,8 +1218,10 @@ mod beta_sweep {
                     .map(|s| s.unwrap() as f32 / 32768.0)
                     .collect();
                 let mut rig = Rig::new(sr);
-                rig.links.settings.lock().unwrap().resonator.frontend = frontend;
-                rig.record_tape(windows);
+                let mut settings = AnalysisSettings::default();
+                settings.resonator.frontend = frontend;
+                *rig.links.settings.lock().unwrap() = settings.clone();
+                rig.record_tape(TapeWindows::AsHeard);
                 let mut cursor = None;
                 let mut live = Vec::new();
                 let mut live_t = Vec::new();
@@ -1166,69 +1235,85 @@ mod beta_sweep {
                         }
                     }
                 }
-                let tape = rig.take_tape(sr);
-                let decoded = decode_tape(&tape);
-                // Read at the live line's frame times: a centred tape's own frames sit half
-                // a window earlier.
-                let offline: Vec<Option<f32>> = live_t
-                    .iter()
-                    .map(|t| tape_index_at(&tape, *t).and_then(|index| decoded[index].map(|(midi, _)| midi)))
-                    .collect();
-                // `OFFLINE_DIFF=<take>`: where the two lines disagree, as runs of rounded
-                // notes with the level the gate saw — for reading a disagreement off the
-                // take rather than off the totals.
-                if std::env::var("OFFLINE_DIFF").is_ok_and(|v| v == *name) {
-                    let round = |v: Option<f32>| v.map(|m| m.round() as i32);
-                    let mut k = 0;
-                    while k < live.len() {
-                        let key = (round(live[k]), round(offline[k]));
-                        let start = k;
-                        while k < live.len() && (round(live[k]), round(offline[k])) == key {
-                            k += 1;
-                        }
-                        if key.0 != key.1 {
-                            println!(
-                                "  {:.2}–{:.2}s live {:?} offline {:?} ({} frames, gated-in {})",
-                                live_t[start],
-                                live_t[k - 1],
-                                key.0,
-                                key.1,
-                                k - start,
-                                live_t[start..k]
-                                    .iter()
-                                    .filter(|t| {
-                                        tape_index_at(&tape, **t).is_some_and(|i| tape[i].frame.is_some())
-                                    })
-                                    .count()
-                            );
+                let heard = rig.take_tape(sr);
+                let pitches = decode_tape(&heard, TapeDecode::Frontend);
+                let centred = Rig::reanalyse(&samples, sr, settings);
+                for (windows, tape, decoded) in [
+                    (TapeWindows::AsHeard, &heard, &pitches),
+                    (TapeWindows::Centred, &centred.tape, &centred.pitches),
+                ] {
+                    // Read at the live line's frame times: a centred tape's own frames sit half
+                    // a window earlier.
+                    let offline: Vec<Option<f32>> = live_t
+                        .iter()
+                        .map(|t| {
+                            tape_index_at(tape, *t).and_then(|index| decoded[index].map(|(midi, _)| midi))
+                        })
+                        .collect();
+                    // `OFFLINE_DIFF=<take>`: where the two lines disagree, as runs of rounded
+                    // notes with the level the gate saw — for reading a disagreement off the
+                    // take rather than off the totals.
+                    if std::env::var("OFFLINE_DIFF").is_ok_and(|v| v == *name) {
+                        let round = |v: Option<f32>| v.map(|m| m.round() as i32);
+                        let mut k = 0;
+                        while k < live.len() {
+                            let key = (round(live[k]), round(offline[k]));
+                            let start = k;
+                            while k < live.len() && (round(live[k]), round(offline[k])) == key {
+                                k += 1;
+                            }
+                            if key.0 != key.1 {
+                                println!(
+                                    "  {:.2}–{:.2}s live {:?} offline {:?} ({} frames, gated-in {})",
+                                    live_t[start],
+                                    live_t[k - 1],
+                                    key.0,
+                                    key.1,
+                                    k - start,
+                                    live_t[start..k]
+                                        .iter()
+                                        .filter(|t| {
+                                            tape_index_at(tape, **t).is_some_and(|i| tape[i].frame.is_some())
+                                        })
+                                        .count()
+                                );
+                            }
                         }
                     }
-                }
 
-                let mut octaves = [0.0f32; 2];
-                for (k, (label, verdicts)) in [("live", &live), ("offline", &offline)].into_iter().enumerate()
-                {
-                    let (inside, octave) = tally(verdicts, lo..=hi);
-                    octaves[k] = octave;
-                    print!(
-                        "{frontend:?} {windows:?} {name} {label:<7} in={inside:.2}% octave={octave:.2}% voiced={:.2}%",
-                        100.0 * verdicts.iter().flatten().count() as f32 / verdicts.len() as f32
-                    );
-                    for MustRemain { label, midi } in must_remain {
-                        print!(" {label}={:.2}%", on_note(verdicts, *midi));
+                    let mut octaves = [0.0f32; 2];
+                    let mut in_band = [0.0f32; 2];
+                    for (k, (label, verdicts)) in
+                        [("live", &live), ("offline", &offline)].into_iter().enumerate()
+                    {
+                        let (inside, octave) = tally(verdicts, lo..=hi);
+                        in_band[k] = inside;
+                        octaves[k] = octave;
+                        print!(
+                            "{frontend:?} {windows:?} {name} {label:<7} in={inside:.2}% octave={octave:.2}% voiced={:.2}%",
+                            100.0 * verdicts.iter().flatten().count() as f32 / verdicts.len() as f32
+                        );
+                        for MustRemain { label, midi } in must_remain {
+                            print!(" {label}={:.2}%", on_note(verdicts, *midi));
+                        }
+                        println!("  top: {}", top_notes(verdicts));
                     }
-                    println!("  top: {}", top_notes(verdicts));
-                }
-                if name.starts_with("g_open_") && name.ends_with("_strokes") && octaves[1] > octaves[0] {
-                    failures.push(format!(
+                    if name.starts_with("g_open_") && name.ends_with("_strokes") && octaves[1] > octaves[0] {
+                        failures.push(format!(
                         "{frontend:?} {windows:?}: offline shows more phantom octave than live on {name}: \
                          {octaves:?}"
                     ));
-                }
-                for MustRemain { label, midi } in must_remain {
-                    if on_note(&offline, *midi) <= 0.0 {
+                    }
+                    for MustRemain { label, midi } in must_remain {
+                        if on_note(&offline, *midi) <= 0.0 {
+                            failures.push(format!(
+                                "{frontend:?} {windows:?}: offline deleted the played {label} on {name}"
+                            ));
+                        }
+                    }
+                    if windows == TapeWindows::Centred && in_band[1] < in_band[0] {
                         failures.push(format!(
-                            "{frontend:?} {windows:?}: offline deleted the played {label} on {name}"
+                            "{frontend:?} {windows:?}: in-band coverage dropped on {name}: {in_band:?}"
                         ));
                     }
                 }

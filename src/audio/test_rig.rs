@@ -11,6 +11,12 @@ use web_time::{
     Instant,
 };
 
+#[cfg(test)]
+use crate::audio::core::{
+    ANALYSIS_INTERVAL,
+    MELODY_LEVEL_GATE,
+    normalized_level,
+};
 use crate::audio::core::{
     AnalysisPipeline,
     PipelineLinks,
@@ -18,11 +24,28 @@ use crate::audio::core::{
 };
 use crate::audio::dsp::melody::{
     MelodyTape,
+    TapeDecode,
     TapeFrame,
     TapeWindows,
+    decode_tape,
 };
 use crate::audio::sample_rate::SampleRate;
-use crate::audio::types::MelodyFrame;
+use crate::audio::types::{
+    AnalysisSettings,
+    MelodyFrame,
+    PitchFrontend,
+};
+
+/// Publish interval for a centred replay. With the rig's 10 ms callbacks this
+/// produces the 20 ms bank/RT-SWIPE tape used in О2; window frontends set
+/// their own sample hops. The input settings come from the recording, so the
+/// replay chooses its interval independently of the display slider.
+const TAPE_PUBLISH_INTERVAL_MS: u64 = 16;
+
+pub(crate) struct Reanalysis {
+    pub(crate) tape:    Vec<TapeFrame>,
+    pub(crate) pitches: Vec<Option<(f32, f32)>>,
+}
 
 /// Both pipelines and the links between them (shared state, settings, gain, the level
 /// atomic one writes and the other reads) — what `native`/`wasm` build around a device stream.
@@ -37,6 +60,57 @@ pub(crate) struct Rig {
 }
 
 impl Rig {
+    /// Replay a recording on its audio clock and decode its centred tape.
+    /// The bank and RT-SWIPE use a second tape of raw pYIN hypotheses as
+    /// evidence in the same take decoder. Each tape uses the normal pipelines.
+    pub(crate) fn reanalyse(
+        samples: &[f32],
+        sample_rate: SampleRate,
+        mut settings: AnalysisSettings,
+    ) -> Reanalysis {
+        let tape = Self::centred_tape(samples, sample_rate, settings.clone());
+        let frontend = settings.resonator.frontend;
+        let pitches = if matches!(frontend, PitchFrontend::ResonatorBank | PitchFrontend::RtSwipe) {
+            settings.resonator.frontend = PitchFrontend::Pyin;
+            let pyin = Self::centred_tape(samples, sample_rate, settings);
+            let evidence = if frontend == PitchFrontend::ResonatorBank {
+                TapeDecode::BankWithPyin(&pyin)
+            } else {
+                TapeDecode::RtSwipeWithPyin(&pyin)
+            };
+            decode_tape(&tape, evidence)
+        } else {
+            decode_tape(&tape, TapeDecode::Frontend)
+        };
+        Reanalysis { tape, pitches }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_centred_tape(tape: &mut [TapeFrame], samples: &[f32], sample_rate: SampleRate) {
+        let half = sample_rate.samples_in(ANALYSIS_INTERVAL / 2);
+        for entry in tape {
+            let at = (entry.t * sample_rate.0 as f64).round() as usize;
+            let start = at.saturating_sub(half);
+            let end = (at + half).min(samples.len());
+            if start >= end || normalized_level(&samples[start..end]) < MELODY_LEVEL_GATE {
+                entry.frame = None;
+            }
+        }
+    }
+
+    pub(crate) fn centred_tape(
+        samples: &[f32],
+        sample_rate: SampleRate,
+        mut settings: AnalysisSettings,
+    ) -> Vec<TapeFrame> {
+        settings.resonator.update_ms = TAPE_PUBLISH_INTERVAL_MS;
+        let mut rig = Self::new(sample_rate);
+        *rig.links.settings.lock().unwrap() = settings;
+        rig.record_tape(TapeWindows::Centred);
+        rig.feed(samples, sample_rate);
+        rig.take_tape(sample_rate)
+    }
+
     pub(crate) fn new(sample_rate: SampleRate) -> Self {
         let links = PipelineLinks::new(1.0);
         links.shared.lock().unwrap().reset();

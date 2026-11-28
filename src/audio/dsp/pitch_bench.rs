@@ -50,8 +50,12 @@ use std::path::{
 
 use crate::audio::dsp::analysis_math::slide_in;
 use crate::audio::dsp::melody::{
+    TapeDecode,
+    TapeFrame,
     TapeWindows,
     decode_tape,
+    decode_tape_with_beta,
+    decode_tape_with_pyin,
 };
 use crate::audio::dsp::pyin::PitchTracker;
 use crate::audio::dsp::resonator::ResonatorAnalyzer;
@@ -66,8 +70,12 @@ use crate::audio::dsp::spectral_yin::{
 };
 use crate::audio::dsp::swipe::tracked_bins;
 use crate::audio::sample_rate::SampleRate;
-use crate::audio::test_rig::Rig;
+use crate::audio::test_rig::{
+    Reanalysis,
+    Rig,
+};
 use crate::audio::types::{
+    AnalysisSettings,
     PitchFrontend,
     SalienceHeat,
 };
@@ -212,6 +220,12 @@ struct Calm {
     /// band. False voicing can join two true runs or add a spurious run; neither is hidden.
     truth_runs:     u32,
     estimate_runs:  u32,
+    /// Whole truth gaps with estimated pitch continuously present on both sides and inside.
+    bridged_gaps:   u32,
+    bridging_gap:   bool,
+    /// Whole voiced truth runs with no estimated pitch anywhere in the run.
+    missed_runs:    u32,
+    missing_run:    bool,
 }
 
 impl Calm {
@@ -220,11 +234,28 @@ impl Calm {
 
         let in_truth = |f: &PrevFrame| f.truth.is_some();
         let in_estimate = |f: &PrevFrame| mask.admit(f.estimate).is_some();
-        if in_truth(&frame) && !prev.as_ref().is_some_and(in_truth) {
-            self.truth_runs += 1;
-        }
         if in_estimate(&frame) && !prev.as_ref().is_some_and(in_estimate) {
             self.estimate_runs += 1;
+        }
+        let has_truth = in_truth(&frame);
+        let has_estimate = in_estimate(&frame);
+        let had_truth = prev.as_ref().is_some_and(in_truth);
+        match (had_truth, has_truth) {
+            (false, true) => {
+                self.truth_runs += 1;
+                self.bridged_gaps += u32::from(self.bridging_gap && has_estimate);
+                self.missing_run = !has_estimate;
+                self.missed_runs += u32::from(self.missing_run);
+            }
+            (true, true) if self.missing_run && has_estimate => {
+                self.missing_run = false;
+                self.missed_runs -= 1;
+            }
+            (true, false) => {
+                self.bridging_gap = prev.as_ref().is_some_and(in_estimate) && has_estimate;
+            }
+            (false, false) => self.bridging_gap &= has_estimate,
+            _ => {}
         }
         if frame.verdict == Verdict::Octave && prev.is_none_or(|p| p.verdict != Verdict::Octave) {
             self.octave_events += 1;
@@ -254,6 +285,8 @@ impl Calm {
         self.voiced_seconds += other.voiced_seconds;
         self.truth_runs += other.truth_runs;
         self.estimate_runs += other.estimate_runs;
+        self.bridged_gaps += other.bridged_gaps;
+        self.missed_runs += other.missed_runs;
         for (bin, count) in &other.jitter {
             *self.jitter.entry(*bin).or_default() += count;
         }
@@ -759,6 +792,13 @@ fn bench_melody(
     stage: MelodyStage,
 ) -> Vec<Tally> {
     let (sample_rate, samples) = corpus_audio(audio);
+    if matches!(stage, MelodyStage::Offline(TapeWindows::Centred)) {
+        let mut settings = AnalysisSettings::default();
+        settings.resonator.frontend = frontend;
+        assert_eq!(settings.concert_pitch_hz, CONCERT_PITCH_HZ);
+        let Reanalysis { tape, pitches } = Rig::reanalyse(&samples, sample_rate, settings);
+        return score_tape(&tape, pitches, annotation, scorings);
+    }
     let mut rig = Rig::new(sample_rate);
     {
         let mut settings = rig.links.settings.lock().unwrap();
@@ -767,25 +807,22 @@ fn bench_melody(
         assert_eq!(settings.concert_pitch_hz, CONCERT_PITCH_HZ);
         settings.resonator.frontend = frontend;
     }
-    let mut tallies = vec![Tally::default(); scorings.len()];
-
     if let MelodyStage::Offline(windows) = stage {
-        // The same engine — decided again over the whole take, from the live decoder's
-        // frames or their centred counterparts. The tape keeps every frame, so the history
-        // cursor below has nothing to add here. Each frame is scored at the time its
-        // evidence describes (`TapeFrame::t`).
+        // O1 baseline from exactly the frames the live decoder saw. Score at their
+        // own times, just as with the centred replay above.
         rig.record_tape(windows);
         rig.feed(&samples, sample_rate);
         let tape = rig.take_tape(sample_rate);
-        for (entry, estimate) in tape.iter().zip(decode_tape(&tape)) {
-            for (tally, scoring) in tallies.iter_mut().zip(scorings) {
-                score_frame(tally, entry.t as f32, annotation, scoring, estimate);
-            }
-        }
-        return tallies;
+        return score_tape(
+            &tape,
+            decode_tape(&tape, TapeDecode::Frontend),
+            annotation,
+            scorings,
+        );
     }
 
     // Half a second: well inside the 2 s history, and a whole number of 10 ms chunks.
+    let mut tallies = vec![Tally::default(); scorings.len()];
     let piece = Rig::chunk(sample_rate) * 50;
     let mut cursor = None;
     for part in samples.chunks(piece) {
@@ -803,6 +840,21 @@ fn bench_melody(
             for (tally, scoring) in tallies.iter_mut().zip(scorings) {
                 score_frame(tally, seconds, annotation, scoring, estimate);
             }
+        }
+    }
+    tallies
+}
+
+fn score_tape(
+    tape: &[TapeFrame],
+    estimates: Vec<Option<(f32, f32)>>,
+    annotation: &Annotation,
+    scorings: &[Scoring],
+) -> Vec<Tally> {
+    let mut tallies = vec![Tally::default(); scorings.len()];
+    for (entry, estimate) in tape.iter().zip(estimates) {
+        for (tally, scoring) in tallies.iter_mut().zip(scorings) {
+            score_frame(tally, entry.t as f32, annotation, scoring, estimate);
         }
     }
     tallies
@@ -1100,6 +1152,8 @@ fn calm_counts_runs_pairs_and_pieces() {
         (2, 2),
         "the gap splits the estimate; false voicing connects the two truth segments"
     );
+    assert_eq!(calm.bridged_gaps, 1);
+    assert_eq!(calm.missed_runs, 0);
     assert_eq!(calm.jitter_pairs(), 5);
     assert!(
         (calm.jitter_quantile(0.5).unwrap() - 0.1).abs() < 1e-4,
@@ -1572,10 +1626,14 @@ fn melody_rpa_on_corpus() {
             )
         }
     };
-    println!(
-        "Frontend beta: {}",
-        crate::audio::dsp::melody::salience_beta(frontend)
-    );
+    if matches!(stage, MelodyStage::Offline(TapeWindows::Centred)) {
+        println!("Centred replay with О2б emissions (see docs/pitch_benchmark.md)");
+    } else {
+        println!(
+            "Frontend beta: {}",
+            crate::audio::dsp::melody::salience_beta(frontend)
+        );
+    }
     run_corpus(
         &format!("melody {stage:?} (whole engine, {frontend:?}) RPA · MDB-stem-synth"),
         &[0.0, 16.0, 32.0, 48.0, 64.0],
@@ -1674,6 +1732,15 @@ fn run_corpus(
     default_lags_ms: &[f32],
     bench: impl Fn(&Path, &Annotation, &[Scoring]) -> Vec<Tally> + Sync,
 ) {
+    run_corpus_variants(headline, default_lags_ms, &[], bench);
+}
+
+fn run_corpus_variants(
+    headline: &str,
+    default_lags_ms: &[f32],
+    variants: &[&str],
+    bench: impl Fn(&Path, &Annotation, &[Scoring]) -> Vec<Tally> + Sync,
+) {
     let lags_ms = lags_ms_from_env(default_lags_ms);
     let bands = bands_from_env();
     let grid = scorings(&bands, &lags_ms);
@@ -1716,26 +1783,139 @@ fn run_corpus(
     });
     finished.sort_by_key(|(index, _)| *index);
 
-    let mut per_scoring = vec![Tally::default(); grid.len()];
-    for (index, tallies) in &finished {
-        let id = &selected[*index].0;
-        for (corpus, tally) in per_scoring.iter_mut().zip(tallies) {
-            corpus.merge(tally);
+    for variant in 0..variants.len().max(1) {
+        if let Some(label) = variants.get(variant) {
+            println!("\n=== {label} ===");
         }
-        // Per track, report the first band's sweep as bare RPAs — the shape (does it
-        // climb? where does it flatten?) is the per-track story; the breakdown, and the
-        // other bands, belong to the corpus summary.
-        let sweep: Vec<String> = tallies[..lags_ms.len()]
-            .iter()
-            .map(|t| format!("{:>5.1}", t.rpa()))
-            .collect();
-        println!("  {:<48} RPA {}", id, sweep.join(" "));
-    }
+        let mut per_scoring = vec![Tally::default(); grid.len()];
+        for (index, tallies) in &finished {
+            let tallies = &tallies[variant * grid.len()..][..grid.len()];
+            let id = &selected[*index].0;
+            for (corpus, tally) in per_scoring.iter_mut().zip(tallies) {
+                corpus.merge(tally);
+            }
+            // Per track, report the first band's sweep as bare RPAs — the shape (does it
+            // climb? where does it flatten?) is the per-track story; the breakdown, and the
+            // other bands, belong to the corpus summary.
+            let sweep: Vec<String> = tallies[..lags_ms.len()]
+                .iter()
+                .map(|t| format!("{:>5.1}", t.rpa()))
+                .collect();
+            println!("  {:<48} RPA {}", id, sweep.join(" "));
+        }
 
-    for (index, (label, _)) in bands.iter().enumerate() {
-        let band = &per_scoring[index * lags_ms.len()..(index + 1) * lags_ms.len()];
-        report(label, &lags_ms, band);
+        for (index, (label, _)) in bands.iter().enumerate() {
+            let band = &per_scoring[index * lags_ms.len()..(index + 1) * lags_ms.len()];
+            report(label, &lags_ms, band);
+        }
     }
+}
+
+#[test]
+#[ignore = "needs datasets/MDB-stem-synth"]
+fn offline_centred_beta_sweep() {
+    let key = std::env::var("PITCH_BENCH_FRONTEND").unwrap();
+    let (frontend, guide, scales): (_, _, &[(f32, f32)]) = match key.as_str() {
+        "bank_local" => {
+            (
+                PitchFrontend::ResonatorBank,
+                None,
+                &[(40.0, 0.0), (20.0, 1.0), (40.0, 1.0), (60.0, 1.0)],
+            )
+        }
+        "bank" => {
+            (
+                PitchFrontend::ResonatorBank,
+                None,
+                &[
+                    (20.0, 0.0),
+                    (40.0, 0.0),
+                    (60.0, 0.0),
+                    (80.0, 0.0),
+                    (120.0, 0.0),
+                    (160.0, 0.0),
+                ],
+            )
+        }
+        "rtswipe" => {
+            (
+                PitchFrontend::RtSwipe,
+                None,
+                &[
+                    (5.0, 0.0),
+                    (10.0, 0.0),
+                    (15.0, 0.0),
+                    (20.0, 0.0),
+                    (25.0, 0.0),
+                    (30.0, 0.0),
+                    (40.0, 0.0),
+                ],
+            )
+        }
+        "fused_pyin" => {
+            (
+                PitchFrontend::ResonatorBank,
+                Some(PitchFrontend::Pyin),
+                &[(20.0, 0.5), (40.0, 0.25), (40.0, 0.5), (40.0, 1.0), (60.0, 1.0)],
+            )
+        }
+        "rtswipe_pyin" => {
+            (
+                PitchFrontend::RtSwipe,
+                Some(PitchFrontend::Pyin),
+                &[(20.0, 0.25), (25.0, 0.25), (30.0, 0.25)],
+            )
+        }
+        _ => panic!("expected bank, rtswipe, fused_pyin, rtswipe_pyin or bank_local"),
+    };
+    let local_gate = key.ends_with("_local");
+    let labels: Vec<String> = scales
+        .iter()
+        .map(|(beta, weight)| {
+            if local_gate {
+                format!("beta={beta} local_gate={}", *weight > 0.0)
+            } else if guide.is_some() {
+                format!("beta={beta} weight={weight}")
+            } else {
+                format!("beta={beta}")
+            }
+        })
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    run_corpus_variants(
+        &format!("offline_centred {key} beta sweep"),
+        &[0.0],
+        &labels,
+        |audio, annotation, scorings| {
+            let (sample_rate, samples) = corpus_audio(audio);
+            let record = |source| {
+                let mut settings = AnalysisSettings::default();
+                settings.resonator.frontend = source;
+                Rig::centred_tape(&samples, sample_rate, settings)
+            };
+            let tape = record(frontend);
+            let guide = guide.map(record);
+            let local = local_gate.then(|| {
+                let mut filtered = tape.clone();
+                Rig::gate_centred_tape(&mut filtered, &samples, sample_rate);
+                filtered
+            });
+            let mut results = Vec::new();
+            for &(beta, weight) in scales {
+                let frames = if weight > 0.0 {
+                    local.as_deref().unwrap_or(&tape)
+                } else {
+                    &tape
+                };
+                let decoded = match &guide {
+                    Some(pyin) => decode_tape_with_pyin(frames, beta, pyin, weight),
+                    _ => decode_tape_with_beta(frames, |_| beta),
+                };
+                results.extend(score_tape(frames, decoded, annotation, scorings));
+            }
+            results
+        },
+    );
 }
 
 /// **The check on the checker.** Score SwiftF0's trajectory with our scorer and require
@@ -1974,6 +2154,10 @@ fn report(headline: &str, lags_ms: &[f32], per_lag: &[Tally]) {
         pct(corpus.false_voiced, corpus.unvoiced),
         corpus.false_voiced,
         corpus.unvoiced
+    );
+    println!(
+        "  voiced runs        : {} truth gaps bridged, {} of {} truth runs missed",
+        corpus.calm.bridged_gaps, corpus.calm.missed_runs, corpus.calm.truth_runs
     );
     // Where the misses actually are. Sorted by frequency, not by interval: the question
     // this answers is "what is the dominant failure", and the answer should be readable
