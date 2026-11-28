@@ -1199,6 +1199,10 @@ mod beta_sweep {
     #[test]
     #[ignore = "needs testdata/*.wav — run with --ignored --nocapture"]
     fn offline_line_on_the_takes() {
+        use crate::audio::dsp::segmenter::{
+            OFFLINE_CONTEXT_SECONDS,
+            OFFLINE_CONTEXT_SWEEP,
+        };
         use crate::audio::test_rig::Rig;
         use crate::audio::types::AnalysisSettings;
         let mut failures = Vec::new();
@@ -1238,6 +1242,43 @@ mod beta_sweep {
                 let heard = rig.take_tape(sr);
                 let pitches = decode_tape(&heard, TapeDecode::Frontend);
                 let centred = Rig::reanalyse(&samples, sr, settings);
+                if frontend == PitchFrontend::RtSwipe {
+                    let live_notes = rig.take_timed_notes();
+                    let mut report = |label: &str, notes: &[crate::audio::dsp::segmenter::TimedNote]| {
+                        let verdicts: Vec<_> = live_t
+                            .iter()
+                            .map(|&t| {
+                                let i = notes.partition_point(|note| note.offset <= t);
+                                notes
+                                    .get(i)
+                                    .filter(|note| note.onset <= t)
+                                    .map(|note| f32::from(note.note.midi.as_u8()) + note.note.cents / 100.0)
+                            })
+                            .collect();
+                        let (inside, octave) = tally(&verdicts, lo..=hi);
+                        print!(
+                            "notes {name} {label}: {} in={inside:.2}% octave={octave:.2}%",
+                            notes.len()
+                        );
+                        for MustRemain { label: pitch, midi } in must_remain {
+                            let coverage = on_note(&verdicts, *midi);
+                            print!(" {pitch}={coverage:.2}%");
+                            if label != "live" && coverage <= 0.0 {
+                                failures.push(format!("notes {label} deleted the played {pitch} in {name}"));
+                            }
+                        }
+                        println!();
+                    };
+                    report("live", &live_notes);
+                    for context in OFFLINE_CONTEXT_SWEEP {
+                        let notes = if context == OFFLINE_CONTEXT_SECONDS {
+                            centred.notes()
+                        } else {
+                            centred.notes_with_context(context)
+                        };
+                        report(&format!("{:.0} ms", context * 1000.0), &notes);
+                    }
+                }
                 for (windows, tape, decoded) in [
                     (TapeWindows::AsHeard, &heard, &pitches),
                     (TapeWindows::Centred, &centred.tape, &centred.pitches),

@@ -29,6 +29,11 @@ use crate::audio::dsp::melody::{
     TapeWindows,
     decode_tape,
 };
+use crate::audio::dsp::segmenter::{
+    OFFLINE_CONTEXT_SECONDS,
+    TimedNote,
+    segment_tape,
+};
 use crate::audio::sample_rate::SampleRate;
 use crate::audio::types::{
     AnalysisSettings,
@@ -43,8 +48,26 @@ use crate::audio::types::{
 const TAPE_PUBLISH_INTERVAL_MS: u64 = 16;
 
 pub(crate) struct Reanalysis {
-    pub(crate) tape:    Vec<TapeFrame>,
+    pub(crate) tape: Vec<TapeFrame>,
     pub(crate) pitches: Vec<Option<(f32, f32)>>,
+    end: f64,
+    #[cfg(test)]
+    pub(crate) live_notes: Vec<TimedNote>,
+}
+
+impl Reanalysis {
+    /// Written notes on the same audio clock as the decoded frames.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the written line is consumed by the benchmark until О4")
+    )]
+    pub(crate) fn notes(&self) -> Vec<TimedNote> {
+        self.notes_with_context(OFFLINE_CONTEXT_SECONDS)
+    }
+
+    pub(crate) fn notes_with_context(&self, context_seconds: f64) -> Vec<TimedNote> {
+        segment_tape(&self.tape, &self.pitches, self.end, context_seconds)
+    }
 }
 
 /// Both pipelines and the links between them (shared state, settings, gain, the level
@@ -68,7 +91,13 @@ impl Rig {
         sample_rate: SampleRate,
         mut settings: AnalysisSettings,
     ) -> Reanalysis {
-        let tape = Self::centred_tape(samples, sample_rate, settings.clone());
+        let mut rig = Self::replay_centred(samples, sample_rate, settings.clone());
+        // The centred replay also publishes the ordinary live line. Read it
+        // before padding with silence to finish the centred windows.
+        #[cfg(test)]
+        let live_notes = rig.take_timed_notes();
+        let tape = rig.take_tape(sample_rate);
+        drop(rig);
         let frontend = settings.resonator.frontend;
         let pitches = if matches!(frontend, PitchFrontend::ResonatorBank | PitchFrontend::RtSwipe) {
             settings.resonator.frontend = PitchFrontend::Pyin;
@@ -82,7 +111,13 @@ impl Rig {
         } else {
             decode_tape(&tape, TapeDecode::Frontend)
         };
-        Reanalysis { tape, pitches }
+        Reanalysis {
+            tape,
+            pitches,
+            end: samples.len() as f64 / f64::from(sample_rate.0),
+            #[cfg(test)]
+            live_notes,
+        }
     }
 
     #[cfg(test)]
@@ -101,14 +136,18 @@ impl Rig {
     pub(crate) fn centred_tape(
         samples: &[f32],
         sample_rate: SampleRate,
-        mut settings: AnalysisSettings,
+        settings: AnalysisSettings,
     ) -> Vec<TapeFrame> {
+        Self::replay_centred(samples, sample_rate, settings).take_tape(sample_rate)
+    }
+
+    fn replay_centred(samples: &[f32], sample_rate: SampleRate, mut settings: AnalysisSettings) -> Self {
         settings.resonator.update_ms = TAPE_PUBLISH_INTERVAL_MS;
         let mut rig = Self::new(sample_rate);
         *rig.links.settings.lock().unwrap() = settings;
         rig.record_tape(TapeWindows::Centred);
         rig.feed(samples, sample_rate);
-        rig.take_tape(sample_rate)
+        rig
     }
 
     pub(crate) fn new(sample_rate: SampleRate) -> Self {
@@ -197,6 +236,11 @@ impl Rig {
             .take()
             .expect("record_tape was not called before feeding")
             .frames
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_timed_notes(&self) -> Vec<TimedNote> {
+        self.links.shared.lock().unwrap().segmenter.take_timed_notes()
     }
 
     #[cfg(test)]

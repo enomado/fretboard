@@ -42,6 +42,7 @@
 //! `docs/pitch_benchmark.md`.
 
 use std::collections::BTreeMap;
+mod notes;
 mod transitions;
 use std::path::{
     Path,
@@ -796,7 +797,7 @@ fn bench_melody(
         let mut settings = AnalysisSettings::default();
         settings.resonator.frontend = frontend;
         assert_eq!(settings.concert_pitch_hz, CONCERT_PITCH_HZ);
-        let Reanalysis { tape, pitches } = Rig::reanalyse(&samples, sample_rate, settings);
+        let Reanalysis { tape, pitches, .. } = Rig::reanalyse(&samples, sample_rate, settings);
         return score_tape(&tape, pitches, annotation, scorings);
     }
     let mut rig = Rig::new(sample_rate);
@@ -1759,29 +1760,7 @@ fn run_corpus_variants(
         println!("    white noise at {snr} dB SNR (whole-track RMS) — see `corpus_audio`");
     }
 
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut finished: Vec<(usize, Vec<Tally>)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..jobs)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((_, wav, csv)) = selected.get(index) else {
-                            break;
-                        };
-                        done.push((index, bench(wav, &load_annotation(csv), &grid)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect()
-    });
-    finished.sort_by_key(|(index, _)| *index);
+    let finished = bench_selected_tracks(&selected, jobs, |wav, annotation| bench(wav, annotation, &grid));
 
     for variant in 0..variants.len().max(1) {
         if let Some(label) = variants.get(variant) {
@@ -1809,6 +1788,37 @@ fn run_corpus_variants(
             report(label, &lags_ms, band);
         }
     }
+}
+
+fn bench_selected_tracks<T: Send>(
+    selected: &[(String, PathBuf, PathBuf)],
+    jobs: usize,
+    bench: impl Fn(&Path, &Annotation) -> T + Sync,
+) -> Vec<(usize, T)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut finished = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((_, wav, csv)) = selected.get(index) else {
+                            break;
+                        };
+                        done.push((index, bench(wav, &load_annotation(csv))));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    finished.sort_by_key(|(index, _)| *index);
+    finished
 }
 
 #[test]

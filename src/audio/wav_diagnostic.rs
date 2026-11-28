@@ -89,7 +89,7 @@ pub fn run(wav: &Path, output: &Path, settings: AnalysisSettings) -> Result<usiz
     // The WAV export samples the centred line at the live row times. The tape
     // itself is recorded at the replay cadence, so changing the display
     // cadence can only change which rows read that same line.
-    let Reanalysis { tape, pitches } = Rig::reanalyse(&samples, sr, settings.clone());
+    let Reanalysis { tape, pitches, .. } = Rig::reanalyse(&samples, sr, settings.clone());
     let hz = |pitch: Option<Midi>| pitch.map_or(0.0, |m| m.to_hz(settings.concert_pitch_hz).0);
     for frame in &frames {
         // The tape's frames sit at the centres of their windows, not at the publishes the

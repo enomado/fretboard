@@ -1108,7 +1108,7 @@ mod tests {
                 let mut settings = AnalysisSettings::default();
                 settings.resonator.frontend = frontend;
                 settings.resonator.update_ms = display_ms;
-                let Reanalysis { tape, pitches } = Rig::reanalyse(&take, sr, settings);
+                let Reanalysis { tape, pitches, .. } = Rig::reanalyse(&take, sr, settings);
                 tape.into_iter()
                     .map(|frame| frame.t)
                     .zip(pitches)

@@ -286,13 +286,23 @@ second conservatism tax on a decision already paid for.
 
 ### Stage 2b — note segmentation (`dsp::segmenter::NoteSegmenter`)
 
-Also at plane B's cadence, and the **only** place a note's start and end are decided.
+Also at plane B's cadence, where the live note's start and end are decided.
 Glitch rejection (`MIN_NOTE_SECONDS`), dropout grace (`RELEASE_SECONDS`) and the cents
 average (`CENTS_EMA`) are all specified in *seconds*, so by §4's rule they may not be
 driven by the UI. `now` is derived from the **sample count**, which additionally makes
 a note's duration a musical quantity rather than a count of renderer ticks.
 
 A rejected slip and silence both arrive here as `None`, deliberately — see §5.
+
+Для записанного тейка `Rig::reanalyse` сначала решает центрированную ленту
+тем же треллисом высоты, затем `Reanalysis::notes` может прочитать из неё
+ноты с началом и концом в секундах. Короткий участок разрешается по устойчивым
+сериям по обе стороны. Например, если высота возвращается, короткий выброс
+присоединяется к удержанной ноте. После паузы устойчивый участок может
+уточнить высоту предшествующей короткой атаки и перенести начало к ней.
+Границы задаёт `TapeFrame::t`. Метод применяется к готовой линии высоты
+и не пересчитывает её. Правила и результаты оценки описаны в разделе О3.
+[`pitch_benchmark.md`](pitch_benchmark.md#о3-границы-нот)
 
 ### Stage 3 — the panels
 

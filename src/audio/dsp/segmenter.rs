@@ -36,7 +36,9 @@
 //! precisely because this end treats gaps kindly.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
+use crate::audio::dsp::melody::TapeFrame;
 use crate::audio::types::{
     NoteLine,
     StaffNote,
@@ -87,6 +89,127 @@ pub(crate) struct NoteSegmenter {
     /// Last onset counter seen; a change means a fresh attack, used to split a
     /// re-bowed repeat of the same pitch into a new note.
     last_onset_seq: u64,
+    /// Full, timed history for the corpus scorer. The live snapshot is still capped.
+    #[cfg(test)]
+    timed_history:  Vec<TimedNote>,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "timed notes are consumed by the benchmark until О4")
+)]
+pub(crate) struct TimedNote {
+    pub(crate) note:   StaffNote,
+    pub(crate) onset:  f64,
+    pub(crate) offset: f64,
+}
+
+/// The shortest measured context keeps more short pitch changes on MDB
+/// violin while maintaining the player's bands on all five takes.
+#[cfg_attr(
+    all(not(test), target_arch = "wasm32"),
+    expect(dead_code, reason = "the centred replay entry point is native until О4")
+)]
+pub(crate) const OFFLINE_CONTEXT_SECONDS: f64 = 0.04;
+#[cfg(test)]
+pub(crate) const OFFLINE_CONTEXT_SWEEP: [f64; 4] = [0.0, OFFLINE_CONTEXT_SECONDS, 0.06, 0.08];
+
+/// Segment the decoded pitch line on the tape's clock. A pitch frame owns the
+/// interval up to the next frame, or the end of the recording for the last frame.
+///
+/// Stable runs on both sides decide how to absorb a short stretch. A return to
+/// the same pitch closes a brief dropout or excursion. An entirely voiced attack
+/// before a stable note can inherit its pitch, and a glide between different
+/// notes is divided at its midpoint. A silence between different pitches is kept.
+/// No relative pitch interval (including an octave) carries a special rule.
+#[cfg_attr(
+    all(not(test), target_arch = "wasm32"),
+    expect(dead_code, reason = "the centred replay entry point is native until О4")
+)]
+pub(crate) fn segment_tape(
+    tape: &[TapeFrame],
+    pitches: &[Option<(f32, f32)>],
+    end: f64,
+    context: f64,
+) -> Vec<TimedNote> {
+    assert_eq!(tape.len(), pitches.len());
+    let mut evidence: Vec<_> = pitches
+        .iter()
+        .map(|pitch| pitch.map(|(midi, _)| Midi(midi).nearest_note()))
+        .collect();
+    evidence.truncate(tape.partition_point(|frame| frame.t < end));
+    let mut labels: Vec<_> = evidence.iter().map(|pitch| pitch.map(|(note, _)| note)).collect();
+    let time_at = |i: usize| tape.get(i).map_or(end, |frame| frame.t.min(end));
+    let context = Duration::from_secs_f64(context);
+    // Tape times are floating-point seconds. Comparing at nanosecond precision
+    // gives equal sample spans the same decision even late in a long recording.
+    let is_short = |first, next| Duration::from_secs_f64(time_at(next) - time_at(first)) < context;
+
+    let mut first = 0;
+    let mut after_anchor = 0;
+    let mut left = None;
+    for run in evidence.chunk_by(|a, b| a.map(|(note, _)| note) == b.map(|(note, _)| note)) {
+        let next = first + run.len();
+        if !is_short(first, next) {
+            let right = run[0].map(|(note, _)| note);
+            if first > after_anchor && is_short(after_anchor, first) {
+                let gap = &mut labels[after_anchor..first];
+                if left == right {
+                    gap.fill(left);
+                } else {
+                    match (left, right) {
+                        (Some(_), Some(_)) if gap.iter().all(Option::is_some) => {
+                            let midpoint = (time_at(after_anchor) + time_at(first)) / 2.0;
+                            let split = tape[after_anchor..first].partition_point(|f| f.t < midpoint);
+                            gap[..split].fill(left);
+                            gap[split..].fill(right);
+                        }
+                        (None, Some(_)) => {
+                            let attack = gap.iter().rposition(Option::is_none).map_or(0, |i| i + 1);
+                            gap[attack..].fill(right);
+                        }
+                        (Some(_), None) => {
+                            let release = gap.iter().position(Option::is_none).unwrap_or(gap.len());
+                            gap[..release].fill(left);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            after_anchor = next;
+            left = right;
+        }
+        first = next;
+    }
+
+    let mut notes = Vec::new();
+    let mut first = 0;
+    for run in labels.chunk_by(|a, b| a == b) {
+        let next = first + run.len();
+        if let Some(midi) = run[0] {
+            // Estimate intonation only from frames supporting the resulting pitch.
+            let mut weighted_cents = 0.0;
+            let mut weight = 0.0;
+            for (i, pitch) in evidence[first..next].iter().enumerate() {
+                if let Some((_, cents)) = pitch.filter(|(note, _)| *note == midi) {
+                    let dt = time_at(first + i + 1) - time_at(first + i);
+                    weighted_cents += f64::from(cents) * dt;
+                    weight += dt;
+                }
+            }
+            notes.push(TimedNote {
+                note:   StaffNote {
+                    midi,
+                    cents: (weighted_cents / weight) as f32,
+                },
+                onset:  time_at(first),
+                offset: time_at(next),
+            });
+        }
+        first = next;
+    }
+    notes
 }
 
 impl NoteSegmenter {
@@ -148,14 +271,28 @@ impl NoteSegmenter {
             return;
         };
         if h.last - h.onset >= MIN_NOTE_SECONDS {
-            self.history.push_back(StaffNote {
+            let note = StaffNote {
                 midi:  h.midi,
                 cents: h.cents,
+            };
+            self.history.push_back(note);
+            #[cfg(test)]
+            self.timed_history.push(TimedNote {
+                note,
+                onset: h.onset,
+                offset: h.last,
             });
             while self.history.len() > HISTORY_CAP {
                 self.history.pop_front();
             }
         }
+    }
+
+    /// Close the final live note with the same duration test as any other note.
+    #[cfg(test)]
+    pub(crate) fn take_timed_notes(&mut self) -> Vec<TimedNote> {
+        self.end_current();
+        std::mem::take(&mut self.timed_history)
     }
 
     /// The publishable snapshot: what the panel draws.
@@ -175,6 +312,57 @@ impl NoteSegmenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tape_context_moves_the_attack_and_keeps_a_sustained_octave() {
+        use crate::audio::types::PitchFrontend;
+
+        let times = [0.0, 0.07, 0.09, 0.125, 0.155, 0.17, 0.19, 0.23, 0.29, 0.38, 0.41];
+        let tape: Vec<_> = times
+            .into_iter()
+            .map(|t| {
+                TapeFrame {
+                    t,
+                    frame: None,
+                    frontend: PitchFrontend::RtSwipe,
+                }
+            })
+            .collect();
+        let pitches = [
+            None,
+            Some((57.0, 1.0)), // unstable attack before G3
+            Some((55.2, 1.0)),
+            Some((55.2, 1.0)),
+            Some((67.0, 1.0)), // brief octave excursion
+            None,              // brief dropout
+            Some((55.2, 1.0)),
+            Some((55.2, 1.0)),
+            Some((67.1, 1.0)), // actual octave
+            Some((67.1, 1.0)),
+            None,
+        ];
+        assert_eq!(segment_tape(&tape, &pitches, 0.46, 0.0).len(), 5);
+        let notes = segment_tape(&tape, &pitches, 0.46, OFFLINE_CONTEXT_SECONDS);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].note.midi.as_u8(), 55);
+        assert!((notes[0].note.cents - 20.0).abs() < CENTS_EPS);
+        assert_eq!((notes[0].onset, notes[0].offset), (0.07, 0.29));
+        assert_eq!(notes[1].note.midi.as_u8(), 67);
+        assert_eq!((notes[1].onset, notes[1].offset), (0.29, 0.41));
+
+        let mut late = tape[..3].to_vec();
+        for (frame, t) in late.iter_mut().zip([100.0, 100.01, 100.05]) {
+            frame.t = t;
+        }
+        let notes = segment_tape(
+            &late,
+            &[Some((57.0, 1.0)), Some((55.0, 1.0)), None],
+            100.2,
+            OFFLINE_CONTEXT_SECONDS,
+        );
+        assert_eq!(notes.len(), 1, "a 40 ms run is stable even late in the tape");
+        assert_eq!(notes[0].onset, 100.0);
+    }
 
     /// A gated pitch this frame, as fractional MIDI — what `melody_pitch` carries.
     fn play(midi: i32, cents: f32) -> Option<f32> {
