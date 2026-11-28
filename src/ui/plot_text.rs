@@ -68,9 +68,12 @@ mod tests {
         crate::ui::theme::install_fonts(&ctx);
         let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 300.0));
         // A bare background painter: the frame paints nothing else to tell apart.
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect)
         });
+        // Only the shapes are read; the font atlas upload is discarded on purpose — epaint
+        // panics (debug) on a `TexturesDelta` dropped with unapplied deltas.
+        output.textures_delta.clear();
         output
             .shapes
             .iter()

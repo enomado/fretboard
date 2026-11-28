@@ -37,7 +37,7 @@ rustfft = "6.4.1"
 # Real-input FFT for the RT-SWIPE frontend (`audio::dsp::rtswipe`): half the
 # butterflies of a full complex FFT on a real signal, same output bins. Wraps the
 # same `rustfft` (^6, unifies with the pin above → one `num_complex`, one `Complex32`).
-realfft = "3.5.0"
+realfft = "3.5.1"
 # Fork (PR jhartquist/resonators#6): adds OnePoleBank — the phasor-free, self-
 # stabilizing core (~1.4–1.7× faster) plus an f64 de-rotation fix that keeps
 # phase()/complex() accurate over a long session. We drive the snail's Δφ
@@ -51,7 +51,7 @@ eframe.workspace = true
 
 [dev-dependencies]
 # Direct handle on the same RON used by eframe storage, for the persistence round-trip test.
-ron = "0.12.2"
+ron = "0.12.3"
 # Renders widgets offscreen through the real egui/epaint/wgpu stack, so the pill's
 # text centring can be asserted on actual pixels instead of on font metrics.
 egui_kittest = { version = "0.37", features = ["wgpu"] }
@@ -61,7 +61,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18.2"
-ringbuf = "0.5.3"
+ringbuf = "0.6.0"
 # WAV, both directions, and every end is about the same corpus:
 #   - `audio::native::imp::recorder` WRITES takes straight off the capture ring,
 #     which is what makes a take *be* the signal the detector saw rather than a
@@ -94,9 +94,9 @@ ndk-context = "0.1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { workspace = true, features = ["glow", "persistence"] }
-wasm-bindgen = "0.2.129"
-wasm-bindgen-futures = "0.4.79"
-js-sys = "0.3.106"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
 # Wire format for main-thread ↔ DSP-worker messages (samples / settings out,
 # readings back). Compact binary, much cheaper than JSON for the f32 spectra.
 # Compact binary serde format for the wire protocol. postcard keeps payloads
@@ -108,7 +108,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Web Audio capture (mic via getUserMedia, system via getDisplayMedia) + the
 # audio graph (MediaStreamSource → ScriptProcessor) that ships samples to the
 # DSP web worker.
-web-sys = { version = "0.3.106", features = [
+web-sys = { version = "0.3.107", features = [
     "Document",
     "Window",
     "Element",

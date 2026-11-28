@@ -396,7 +396,15 @@ impl AudioEngine {
             .map(|d| cpal_device_display_name(&d))
     }
 
+    /// Входы, которые можно выбрать. У движка без audio-треда
+    /// ([`Self::without_device`]) их нет: открыть вход ему нечем, а список машины
+    /// разработчика сделал бы UI-стенд зависимым от железа — панель Controls
+    /// опрашивает список раз в 2 с по настенным часам, и под нагрузкой кнопки
+    /// источника включались посреди пиксельного теста.
     pub fn available_inputs(&self) -> Vec<AudioInputOption> {
+        if self.command_tx.is_none() {
+            return Vec::new();
+        }
         enumerate_input_options()
     }
 
@@ -1067,6 +1075,15 @@ impl AudioContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REGRESSION: UI-стенд не видит входов машины. Иначе Controls через 2 с настенных
+    /// часов перечитывал список и перерисовывался — пиксельные тесты `workspace` падали
+    /// под нагрузкой («Controls is not as it was left»). На машине без входов тест
+    /// проходит и без исправления: он страхует стенд на машине разработчика.
+    #[test]
+    fn an_engine_without_a_device_offers_no_inputs() {
+        assert!(AudioEngine::without_device().available_inputs().is_empty());
+    }
 
     /// Серия команд входа сворачивается в одну пересборку с тем же итогом, что у
     /// поочерёдного исполнения: последний запрошенный вход, последний флаг монитора.

@@ -211,7 +211,10 @@ mod tests {
         let ctx = Context::default();
         super::install_fonts(&ctx);
         // Font definitions take effect at the start of the next frame.
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut warmup = ctx.run_ui(Default::default(), |_| {});
+        // Nothing renders here, so the font atlas upload is discarded on purpose; epaint
+        // panics (debug) on a `TexturesDelta` dropped with unapplied deltas.
+        warmup.textures_delta.clear();
         for (font, symbols) in [
             (FontId::proportional(14.0), "▶■●′→√×♯♭♮"),
             (FontId::monospace(14.0), "√×"),

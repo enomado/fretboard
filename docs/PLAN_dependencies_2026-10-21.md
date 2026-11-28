@@ -35,8 +35,8 @@
 - [x] ui-code-smells — сессия 24: инвариант метки `start < end` — в `NoteMark::spanning` (строка файла меток больше не обходит конструктор; нулевая метка отсеивается там же); ролл получает ширину через `Gutters::roll_width` — пейн уже гуттеров давал вывернутый plot, а драг при нулевой ширине писал NaN в окно тейка (kittest). Разбор — в backlog ниже. Разобрать применимые egui-детекторы, состояние панелей, диапазоны и ввод; сохранить поведение, проверить изменённую интеракцию egui_kittest.
 - [x] remaining-findings — сессия 25: unsafe hot-patch в `main.rs` получил SAFETY (доверие к `dx serve`, ребазировка по `aslr_reference`, `for_pid` — только маршрут), отказ dlopen больше не убивает поток hot reload молча; устаревший `allow(too_many_arguments)` у `draw_right_scale` (7 аргументов) снят, остальные 4 `allow` → `expect` с причиной и cfg (wasm/not(test)). Dead-pub/Debug — без правок, разбор в backlog. Исправить оставшиеся приоритетные подтверждённые находки baseline, проверить policy-check и устаревшие allowlist при наличии политики; не изобретать работу ради счётчика.
 - [x] smell-validation — сессия 26: все принятые движки повторены (MCP, clippy, syntax, Dylint, RA на чистой копии — exit 0, кроме неприменимого half-migration); единственный новый firm — repack-flow `AudioEngine`/`AudioContext` держали четвёрку врозь и пересобирали `PipelineLinks` (полумиграция s23) — теперь одно поле `links`. Дельта, FP и остаток — в backlog ниже. Повторить применимые детекторы с сопоставимым охватом, проверить изменения на desktop/wasm/Android, зафиксировать дельту, FP и конкретный оставшийся backlog.
-- [ ] Ноябрьское обновление после s26. Сверить прямые зависимости основного приложения и lifecycle probe с registry и закреплёнными форками, применить доступные обновления. Проверить desktop, wasm и Android по разделу «Границы и проверки», записать причину каждого оставшегося пина.
-- [ ] Проверить изменившийся после s26 код по Clippy, применимым детекторам и тестам UI. Исправить подтверждённые находки и повторить затронутые проверки. Сверить состояние параллельной серии fboffline и выбрать свободные участки, сохраняя её изменения и решения по DSP.
+- [x] Ноябрьское обновление после s26 — сессия 27: ringbuf 0.6.0 (major, код без правок), wasm-bindgen-набор, realfft, ron и 81 транзитивный пакет; ahash удержан на 0.8.12 — вопрос Стасу в разделе «Ноябрьское обновление (сессия 27)». Сверить прямые зависимости основного приложения и lifecycle probe с registry и закреплёнными форками, применить доступные обновления. Проверить desktop, wasm и Android по разделу «Границы и проверки», записать причину каждого оставшегося пина.
+- [ ] Проверить изменившийся после s26 код по Clippy, применимым детекторам и тестам UI. Исправить подтверждённые находки и повторить затронутые проверки. Сверить состояние параллельной серии fboffline и выбрать свободные участки, сохраняя её изменения и решения по DSP. Найдено s27 (не тронуто, файлы fboffline): clippy `unnecessary_lazy_evaluations` ×2 в тестах `src/audio/dsp/pitch_bench.rs:327,962`; на wasm 12 предупреждений dead-code — `melody.rs` (`TapeDecode`, `decode_tape*`, `tape_index_at`, `CENTRED_*`, поля `frame`/`frontend`) и `trellis.rs:333 decode_phrase`: офлайн-декодер не используется в wasm-сборке, нужен cfg или потребитель — решение за fboffline.
 <!-- AUTORUN_TASKS_END -->
 
 Очередь строго последовательная: smell не начинать до завершения всех шести
@@ -270,6 +270,64 @@ registry-зависимостей (три имени standalone probe входя
 - `git diff --check` — pass.
 
 Остатка по обновлениям нет. Smell-аудит в сессии 6 не начинался.
+
+## Ноябрьское обновление (сессия 27)
+
+Сверка 2026-11-29 (`cargo update --dry-run --verbose`, `cargo info`, `git ls-remote` форка),
+toolchain — nightly 1.102.0 (2026-11-22). Применено:
+
+| Область | Было → стало |
+|---|---|
+| Native audio | ringbuf 0.5.3 → **0.6.0** (major) |
+| DSP | realfft 3.5.0 → 3.5.1 |
+| Wasm | wasm-bindgen 0.2.129 → 0.2.130, wasm-bindgen-futures 0.4.79 → 0.4.80, js-sys/web-sys 0.3.106 → 0.3.107, postcard 1.1.3 → 1.2.0 |
+| Dev | ron 0.12.2 → 0.12.3 |
+| Транзитивные | 81 пакет, в т. ч. wgpu/naga 30.0.1 → 30.0.2, accesskit 0.25.1 → 0.25.2; exr больше не тянет pulp/raw-cpuid (взамен multiversion) |
+
+ringbuf 0.6.0: ломающая часть — внутренние трейты (`Raw` вместо unsafe-методов в
+`Producer`/`Consumer`/`RingBuffer`, удалены deprecated frozen-обёртки, появились `try_new` и
+`CapacityError`). Наш срез API (`HeapRb::new`, `Split::split`, `try_push`, `try_pop`, `pop_iter`,
+`occupied_len`) собрался без правок; `SharedRb` и `Caching` сверены диффом исходников 0.5.3/0.6.0 —
+порядок публикации индексов тот же, так что realtime-путь захвата не изменился.
+
+Оставшиеся пины и их причины:
+
+- **ahash 0.8.12 (доступен 0.8.15) — удержан в `Cargo.lock`, манифест не трогает.** 0.8.14/0.8.15
+  переписали хеш-функцию, а `egui::Id` — это хеш ahash с фиксированным сидом: с новой версией
+  меняются все id. `persist::tests::workspace_layout_from_egui_tiles_0_17_1_still_loads` падает
+  (в фикстуре записан id дерева `17911279808499307576`), а у пользователя после обновления один раз
+  пропала бы сохранённая память egui (скролл, свёрнутые секции, состояние под id) — она лежит в
+  хранилище под старыми хешами. Сама раскладка тайлов загрузилась бы: дерево несёт свой id с собой.
+  Пин держит только lockfile: следующий `cargo update` снова поднимет ahash, и этот тест упадёт —
+  тогда `cargo update -p ahash --precise 0.8.12`.
+  **Вопрос Стасу:** принять ahash 0.8.15 ценой разового сброса памяти egui (тогда тест раскладки
+  сравнивать без id дерева или снять новую фикстуру) или держать 0.8.12 до следующего релиза egui?
+- resonators — форк `onepole-bank`, HEAD по-прежнему `67152aa9`, PR #6 не влит, crates.io 0.1.1.
+- subsecond/dioxus-cli-config 0.7.10 — выше только 0.8.0-alpha.4; winit 0.30.13 — выше только
+  0.31.0-beta.4 (и его версию задаёт eframe).
+- eframe/egui/egui_kittest 0.37.0, egui_tiles 0.18.0, cpal 0.18.2, android-activity 0.6.1 и
+  остальные прямые — последние stable, не пины.
+- lifecycle_probe — манифест и lockfile не тронуты: три прямые версии (android-activity 0.6.1,
+  jni 0.22, ndk-context 0.1) последние, а 17 доступных транзитивных патчей изменили бы окружение
+  замера android-activity#174.
+
+Попутно: три headless-теста (`ui::theme::tests::ui_symbols_have_a_glyph`, оба `ui::plot_text::tests`)
+падали и на старом lockfile — epaint в debug паникует на `TexturesDelta`, брошенной с неприменённой
+дельтой (атлас шрифта); тесты теперь явно очищают её, проверки не изменены. Почему они проходили
+в s26, не выяснено (с тех пор сменился только nightly).
+
+Второй попутный отказ — флак пиксельных `workspace::tests::{leaving_a_panel…, turning_the_phone…}`
+(«Controls is not as it was left after a visit to Drone», примерно 1 из 3 полных прогонов при load
+average 33+): Controls раз в 2 с настенных часов перечитывает список входов, а тестовый движок
+`AudioEngine::without_device` отдавал реальные устройства машины — кнопки источника включались
+посреди теста. Теперь движок без audio-треда входов не предлагает (`available_inputs`, тест
+`an_engine_without_a_device_offers_no_inputs`); четыре полных прогона lib подряд зелёные.
+
+Проверено на итоговом графе: `cargo clippy --all-targets` (2 предупреждения — тесты fboffline, см.
+следующий пункт очереди); `cargo test --all-targets` — lib 320 passed, 0 failed, 37 ignored, UI-тесты
+и bin-harness зелёные; `cargo check --target wasm32-unknown-unknown --lib --bins`;
+`cargo check --target aarch64-linux-android --lib` (NDK r27c) и то же `--locked` для lifecycle_probe;
+`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --lib`. APK, браузер и живое аудио не запускались.
 
 ## Текущее состояние — хендоф сессии 20 (Claude)
 
