@@ -11,7 +11,7 @@ use std::io::{
 };
 use std::path::Path;
 
-use super::dsp::melody::tape_index_at;
+use super::dsp::melody::take_decode::tape_index_at;
 use super::sample_rate::SampleRate;
 use super::test_rig::{
     Reanalysis,

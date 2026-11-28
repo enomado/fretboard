@@ -180,7 +180,7 @@ pub(crate) struct SharedState {
     /// will not re-decode. Not cleared by [`Self::reset`]; the tape decoder sees the restarted
     /// sample clock and ends the phrase there itself.
     ///
-    /// [`melody::decode_tape`]: crate::audio::dsp::melody::decode_tape
+    /// [`melody::decode_tape`]: crate::audio::dsp::melody::take_decode::decode_tape
     pub(crate) melody_tape:         Option<MelodyTape>,
 }
 
@@ -1037,7 +1037,7 @@ mod tests {
     /// silence `Rig::take_tape` owes the tape — and this fails.
     #[test]
     fn a_centred_tape_places_a_note_change_where_it_was_played() {
-        use crate::audio::dsp::melody::{
+        use crate::audio::dsp::melody::take_decode::{
             TapeDecode,
             decode_tape,
         };

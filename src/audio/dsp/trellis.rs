@@ -330,6 +330,8 @@ impl PitchTrellis {
     /// cuts a kernel that is never read, as in [`Self::step`]). A phrase is what the live
     /// decoder would decode without a [`Self::reset`]; the caller splits a take at the same
     /// boundaries. One `u16` per state per frame — ~1.7 KB a frame on the 841-state grid.
+    // Единственный потребитель — `melody::take_decode`; гейт тот же, что у него.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn decode_phrase(grid: PitchGrid, frames: &[(Emissions, f32)]) -> Vec<Option<PitchState>> {
         let Some((_, first_dt)) = frames.first() else {
             return Vec::new();
@@ -430,7 +432,7 @@ impl PitchTrellis {
             let drop_out = max_pitch_delta + log_p2uv;
             next[uv] = stay_uv.max(drop_out) + log_emit[uv];
             if let Some(back) = back {
-                back[uv] =(if stay_uv >= drop_out { uv } else { best_pitch }) as u16;
+                back[uv] = (if stay_uv >= drop_out { uv } else { best_pitch }) as u16;
             }
 
             self.delta = next;

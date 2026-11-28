@@ -50,13 +50,15 @@ use std::path::{
 };
 
 use crate::audio::dsp::analysis_math::slide_in;
-use crate::audio::dsp::melody::{
+use crate::audio::dsp::melody::take_decode::{
     TapeDecode,
-    TapeFrame,
-    TapeWindows,
     decode_tape,
     decode_tape_with_beta,
     decode_tape_with_pyin,
+};
+use crate::audio::dsp::melody::{
+    TapeFrame,
+    TapeWindows,
 };
 use crate::audio::dsp::pyin::PitchTracker;
 use crate::audio::dsp::resonator::ResonatorAnalyzer;
@@ -324,7 +326,7 @@ impl Calm {
     }
 
     fn fragmentation(&self) -> Option<f32> {
-        (self.truth_runs > 0).then(|| self.estimate_runs as f32 / self.truth_runs as f32)
+        (self.truth_runs > 0).then_some(self.estimate_runs as f32 / self.truth_runs as f32)
     }
 }
 
@@ -944,7 +946,7 @@ enum MelodyStage {
     /// jitter.
     Salience,
     Raw,
-    /// The whole take decided again with its future in view — `melody::decode_tape` over
+    /// The whole take decided again with its future in view — `melody::take_decode::decode_tape` over
     /// the frames the line was decoded from (full Viterbi, no repair layer). Line vs this is
     /// what the live decoder loses to not seeing ahead; with [`TapeWindows::Centred`] also
     /// what its frames lose to windows that end at the newest sample.
@@ -959,7 +961,7 @@ fn salience_argmax(heat: &SalienceHeat) -> Option<(f32, f32)> {
         .map(|b| (b, heat.data[b]))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
-    (value > 0.0).then(|| (heat.min_midi.0 + bin as f32 / heat.bins_per_semitone, value))
+    (value > 0.0).then_some((heat.min_midi.0 + bin as f32 / heat.bins_per_semitone, value))
 }
 
 /// A corpus WAV as `f32` in −1..1. The corpus is 16-bit mono; anything else is a corpus

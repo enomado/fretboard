@@ -209,6 +209,12 @@
 - Взаимодействие проверяется `egui_kittest`, а не тестами состояния
   ([`interaction-needs-kittest-not-state-tests`](../memory/interaction-needs-kittest-not-state-tests.md)).
 
+- Декодер тейка (`src/audio/dsp/melody/take_decode.rs`) и `PitchTrellis::decode_phrase` сейчас
+  собираются под `cfg(any(test, not(target_arch = "wasm32")))`: до О4 в wasm у них нет потребителя
+  (серия fretboard-deps, сессия 28). Когда пересчёт пойдёт в wasm-воркере, снять оба cfg и
+  `expect(dead_code)` на полях `TapeFrame`. Тогда же проверить предусловие `segment_tape`: времена
+  ленты строго возрастают (лента с перезапуском часов уронит расчёт интервала).
+
 **Гейт:** Стас проверил вживую на своей скрипке.
 
 ### О5. Экспорт (стык с Фазой 4)

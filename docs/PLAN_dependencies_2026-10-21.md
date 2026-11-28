@@ -36,7 +36,7 @@
 - [x] remaining-findings — сессия 25: unsafe hot-patch в `main.rs` получил SAFETY (доверие к `dx serve`, ребазировка по `aslr_reference`, `for_pid` — только маршрут), отказ dlopen больше не убивает поток hot reload молча; устаревший `allow(too_many_arguments)` у `draw_right_scale` (7 аргументов) снят, остальные 4 `allow` → `expect` с причиной и cfg (wasm/not(test)). Dead-pub/Debug — без правок, разбор в backlog. Исправить оставшиеся приоритетные подтверждённые находки baseline, проверить policy-check и устаревшие allowlist при наличии политики; не изобретать работу ради счётчика.
 - [x] smell-validation — сессия 26: все принятые движки повторены (MCP, clippy, syntax, Dylint, RA на чистой копии — exit 0, кроме неприменимого half-migration); единственный новый firm — repack-flow `AudioEngine`/`AudioContext` держали четвёрку врозь и пересобирали `PipelineLinks` (полумиграция s23) — теперь одно поле `links`. Дельта, FP и остаток — в backlog ниже. Повторить применимые детекторы с сопоставимым охватом, проверить изменения на desktop/wasm/Android, зафиксировать дельту, FP и конкретный оставшийся backlog.
 - [x] Ноябрьское обновление после s26 — сессия 27: ringbuf 0.6.0 (major, код без правок), wasm-bindgen-набор, realfft, ron и 81 транзитивный пакет; ahash удержан на 0.8.12 — вопрос Стасу в разделе «Ноябрьское обновление (сессия 27)». Сверить прямые зависимости основного приложения и lifecycle probe с registry и закреплёнными форками, применить доступные обновления. Проверить desktop, wasm и Android по разделу «Границы и проверки», записать причину каждого оставшегося пина.
-- [ ] Проверить изменившийся после s26 код по Clippy, применимым детекторам и тестам UI. Исправить подтверждённые находки и повторить затронутые проверки. Сверить состояние параллельной серии fboffline и выбрать свободные участки, сохраняя её изменения и решения по DSP. Найдено s27 (не тронуто, файлы fboffline): clippy `unnecessary_lazy_evaluations` ×2 в тестах `src/audio/dsp/pitch_bench.rs:327,962`; на wasm 12 предупреждений dead-code — `melody.rs` (`TapeDecode`, `decode_tape*`, `tape_index_at`, `CENTRED_*`, поля `frame`/`frontend`) и `trellis.rs:333 decode_phrase`: офлайн-декодер не используется в wasm-сборке, нужен cfg или потребитель — решение за fboffline.
+- [x] Сессия 28: Clippy all-targets 0 (было 2), wasm 0 предупреждений (было 12) — декодер тейка вынесен в `melody/take_decode.rs` под cfg потребителей; детекторы — только syntax-слой и arg-clump, остальные Dylint не запустились (exit 2), см. раздел «Проверка после fboffline (сессия 28)». Проверить изменившийся после s26 код по Clippy, применимым детекторам и тестам UI. Исправить подтверждённые находки и повторить затронутые проверки. Сверить состояние параллельной серии fboffline и выбрать свободные участки, сохраняя её изменения и решения по DSP. Найдено s27 (не тронуто, файлы fboffline): clippy `unnecessary_lazy_evaluations` ×2 в тестах `src/audio/dsp/pitch_bench.rs:327,962`; на wasm 12 предупреждений dead-code — `melody.rs` (`TapeDecode`, `decode_tape*`, `tape_index_at`, `CENTRED_*`, поля `frame`/`frontend`) и `trellis.rs:333 decode_phrase`: офлайн-декодер не используется в wasm-сборке, нужен cfg или потребитель — решение за fboffline.
 <!-- AUTORUN_TASKS_END -->
 
 Очередь строго последовательная: smell не начинать до завершения всех шести
@@ -328,6 +328,41 @@ average 33+): Controls раз в 2 с настенных часов перечи
 и bin-harness зелёные; `cargo check --target wasm32-unknown-unknown --lib --bins`;
 `cargo check --target aarch64-linux-android --lib` (NDK r27c) и то же `--locked` для lifecycle_probe;
 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --lib`. APK, браузер и живое аудио не запускались.
+
+## Проверка после fboffline (сессия 28)
+
+Серия fboffline остановлена (О1–О3 закрыты, О0 и О4 ждут Стаса), её файлы свободны; DSP-решения
+и эталоны не тронуты — правки ниже не меняют ни одного расчёта.
+
+- **Clippy** `--all-targets`: 2 → 0 (`then(|| …)` → `then_some` в тестах `pitch_bench.rs`).
+- **Wasm dead-code**: 12 → 0. Декодер тейка (`tape_index_at`, `TapeDecode`, `decode_tape*`,
+  константы `CENTRED_*`) перенесён без изменений из `melody.rs` в `src/audio/dsp/melody/take_decode.rs`;
+  модуль и `PitchTrellis::decode_phrase` собираются под `cfg(any(test, not(wasm32)))` — это гейт
+  их единственных потребителей (`audio::test_rig`, `audio::wav_diagnostic`). Запись ленты
+  (`TapeFrame`, `MelodyTape`) осталась в `melody` — её пишет общий `audio::core`; два поля,
+  которые на wasm только пишутся, помечены `expect(dead_code)` с причиной. Когда О4 даст
+  wasm-потребителя, оба cfg снять (записано в О4 плана офлайн-пересчёта).
+- **Rustdoc** `-D warnings` падал на ссылке `Self::without_device` (`native/imp.rs:400`, метод
+  только под `cfg(test)`) — ссылка заменена текстом.
+- **Детекторы** (`stats`: 105 файлов, 1475 fn, 181 struct, 0 parse ERROR). Выполнены syntax-слой
+  (prim, range-sub, range-order, god-file, dep-cycle, option-crutch, naive-time, test-no-assert,
+  nan-swallow, nan-clamp, scan-loop) и compiler arg-clump. В изменённых файлах новых подтверждённых
+  находок нет: option-crutch `segmenter.rs:173` (`position(..).unwrap_or(len)`) и
+  `take_decode.rs:160` (`dt` первого кадра фразы) — законное «до конца»/номинал, не затычка;
+  arg-clump `MelodyTape`/`Reanalysis` — рыхлая пара без общего инварианта; god-file size-only 8
+  (как в s26); mute-тесты 2 — старые пробы-распечатки.
+  **Не выполнены** (exit 2, это не pass): iter-chain, feature-envy, scan-rank, range-flow и
+  compiler-варианты nan-clamp/nan-swallow/scan-loop/range-order — установленный бинарь
+  `code_smell` (сборка 22.11) ждёт Dylint-библиотеки под nightly-2026-07-23, а чекаут
+  инструмента уже перевёл их на nightly-2026-11-14 и сейчас правится другой сессией; нужен
+  `install.sh` после того, как там закончат. Гиперграф MCP не пересобирался: `unsafe_audit` — 1
+  (тот же `main.rs`), в изменённом коде нет unsafe, каналов и статиков.
+- P3 без правки: `segment_tape` требует строго возрастающих времён ленты (один тейк); лента с
+  перезапуском часов уронит `Duration::from_secs_f64` на отрицательном интервале. Сейчас
+  единственный вызов — `Rig::reanalyse` по одному тейку; предусловие стоит проверить при О4.
+- Проверено: `cargo clippy --all-targets`; `cargo test --lib` — 320 passed, 0 failed, 37 ignored
+  (включая kittest-тесты панелей); wasm `--lib --bins`; Android `--lib`; rustdoc lib. APK, браузер
+  и живое аудио не запускались.
 
 ## Текущее состояние — хендоф сессии 20 (Claude)
 

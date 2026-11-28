@@ -22,12 +22,14 @@ use crate::audio::core::{
     PipelineLinks,
     ResonatorPipeline,
 };
+use crate::audio::dsp::melody::take_decode::{
+    TapeDecode,
+    decode_tape,
+};
 use crate::audio::dsp::melody::{
     MelodyTape,
-    TapeDecode,
     TapeFrame,
     TapeWindows,
-    decode_tape,
 };
 use crate::audio::dsp::segmenter::{
     OFFLINE_CONTEXT_SECONDS,
@@ -199,7 +201,7 @@ impl Rig {
         self.links.shared.lock().unwrap().melody_since(after)
     }
 
-    /// Start keeping a frame per publish for [`crate::audio::dsp::melody::decode_tape`]:
+    /// Start keeping a frame per publish for [`crate::audio::dsp::melody::take_decode::decode_tape`]:
     /// the live decoder's own, or its centred counterpart — see [`TapeWindows`]. Call
     /// before feeding.
     pub(crate) fn record_tape(&self, windows: TapeWindows) {
