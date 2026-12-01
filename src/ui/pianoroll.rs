@@ -192,6 +192,8 @@ pub enum Gutters {
     /// second copy of the scale, and the heat at the right edge already shows what is
     /// sounding now.
     Names,
+    /// A compact note gutter and a separate time ruler under the mobile live plot.
+    LiveMobile,
 }
 
 impl Gutters {
@@ -208,13 +210,21 @@ impl Gutters {
         match self {
             Self::NamesAndMeter => LABEL_W,
             Self::Names => COMPACT_LABEL_W,
+            Self::LiveMobile => 34.0,
         }
     }
 
     fn right_w(self) -> f32 {
         match self {
             Self::NamesAndMeter => RIGHT_LABEL_W,
-            Self::Names => 0.0,
+            Self::Names | Self::LiveMobile => 0.0,
+        }
+    }
+
+    fn time_ruler_h(self) -> f32 {
+        match self {
+            Self::LiveMobile => 22.0,
+            Self::NamesAndMeter | Self::Names => 0.0,
         }
     }
 
@@ -235,7 +245,7 @@ impl Gutters {
     fn name_right(self) -> f32 {
         match self {
             Self::NamesAndMeter => LABEL_W - 6.0,
-            Self::Names => COMPACT_LABEL_W - NAME_PAD,
+            Self::Names | Self::LiveMobile => self.left_w() - NAME_PAD,
         }
     }
 }
@@ -268,7 +278,10 @@ const TIME_GRID_LABEL: Color32 = Color32::from_rgb(84, 90, 100);
 pub fn plot_rect(rect: Rect, gutters: Gutters) -> Rect {
     Rect::from_min_max(
         pos2(rect.left() + gutters.left_w(), rect.top()),
-        pos2(rect.right() - gutters.right_w(), rect.bottom()),
+        pos2(
+            rect.right() - gutters.right_w(),
+            rect.bottom() - gutters.time_ruler_h(),
+        ),
     )
 }
 
@@ -495,14 +508,36 @@ fn draw_time_grid_lines(painter: &Painter, map: RollMapping) {
 /// The ruler's numbers — over the heat, see [`draw_pitch_roll`].
 fn draw_time_grid_labels(painter: &Painter, map: RollMapping) {
     let plot = map.plot();
+    let separate_ruler = map.gutters == Gutters::LiveMobile;
+    let (y, size, ink) = if separate_ruler {
+        (plot.bottom() + 5.0, 12.0, color::TEXT_HINT)
+    } else {
+        (plot.bottom() - 3.0, 9.0, TIME_GRID_LABEL)
+    };
     let (ticks, decimals) = time_ticks(map);
     for (x, label) in ticks {
+        let (x, align) = if !separate_ruler {
+            (x + 3.0, Align2::LEFT_BOTTOM)
+        } else if x - plot.left() < 1.0 {
+            (x + 2.0, Align2::LEFT_TOP)
+        } else {
+            (x, Align2::CENTER_TOP)
+        };
         painter.text(
-            pos2(x + 3.0, plot.bottom() - 3.0),
-            Align2::LEFT_BOTTOM,
+            pos2(x, y),
+            align,
             format!("{label:.decimals$}s"),
-            FontId::proportional(9.0),
-            TIME_GRID_LABEL,
+            FontId::proportional(size),
+            ink,
+        );
+    }
+    if separate_ruler {
+        painter.text(
+            pos2(plot.right(), y),
+            Align2::RIGHT_TOP,
+            "Now",
+            FontId::proportional(size),
+            color::TEXT_HEADING,
         );
     }
 }
@@ -655,6 +690,8 @@ fn draw_rows(
     let lo = view_lo.floor() as i32;
     let hi = view_hi.ceil() as i32;
 
+    let mobile = map.gutters == Gutters::LiveMobile;
+    let grid = painter.with_clip_rect(plot);
     for midi in lo..=hi {
         let center_y = map.y_of(midi as f32);
         let top_y = map.y_of(midi as f32 + 0.5);
@@ -664,7 +701,7 @@ fn draw_rows(
         let is_accidental = matches!(pc, 1 | 3 | 6 | 8 | 10);
 
         if is_accidental {
-            painter.rect_filled(
+            grid.rect_filled(
                 Rect::from_min_max(pos2(plot.left(), top_y), pos2(plot.right(), bottom_y)),
                 0.0,
                 ACCIDENTAL_ROW_SHADE,
@@ -677,7 +714,7 @@ fn draw_rows(
         } else {
             color::GRID_LINE
         };
-        painter.line_segment(
+        grid.line_segment(
             [pos2(plot.left(), bottom_y), pos2(plot.right(), bottom_y)],
             Stroke::new(1.0, line_col),
         );
@@ -688,18 +725,23 @@ fn draw_rows(
         if let Ok(note) = PNote::try_from(midi)
             && (row_h >= LABEL_MIN_ROW_H || pc == 0)
         {
-            let (color, size) = if pc == 0 {
+            let (ink, size) = if pc == 0 {
                 (LABEL_OCTAVE, (row_h * 0.72).clamp(9.0, 13.0))
+            } else if mobile {
+                (color::TEXT_HINT, (row_h * 0.72).clamp(9.0, 13.0))
             } else {
                 (color::TEXT_MUTED, (row_h * 0.68).clamp(8.0, 12.0))
             };
-            painter.text(
+            let label = painter.layout_no_wrap(style.midi_name(note), FontId::proportional(size), ink);
+            let pos = Align2::RIGHT_CENTER.anchor_size(
                 pos2(rect.left() + map.gutters.name_right(), center_y),
-                Align2::RIGHT_CENTER,
-                style.midi_name(note),
-                FontId::proportional(size),
-                color,
+                label.size(),
             );
+            // A partially visible row can keep its grid, but must not show half a name
+            // when the pitch window glides or a finger drags it.
+            if !mobile || (pos.top() >= plot.top() && pos.bottom() <= plot.bottom()) {
+                painter.galley(pos.min, label, ink);
+            }
         }
     }
 }

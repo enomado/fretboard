@@ -40,10 +40,7 @@ use crate::ui::snail::{
 };
 use crate::ui::tokens::color;
 #[cfg(any(target_os = "android", test))]
-use crate::ui::tokens::{
-    radius,
-    space,
-};
+use crate::ui::tokens::space;
 use crate::ui::{
     plot_text,
     theme,
@@ -106,8 +103,12 @@ impl App {
     #[cfg(any(target_os = "android", test))]
     pub(super) fn draw_mobile_snail(&mut self, ui: &mut Ui) {
         self.audio.request_resonator();
-        if self.mobile_snail_settings_open {
-            self.draw_mobile_snail_settings_page(ui);
+        if self.mobile_settings_open {
+            if super::workspace::mobile_settings_page(ui, "Snail settings", |ui| {
+                self.draw_mobile_snail_settings(ui);
+            }) {
+                self.mobile_settings_open = false;
+            }
             return;
         }
 
@@ -147,51 +148,8 @@ impl App {
             )
             .clicked()
         {
-            self.mobile_snail_settings_open = true;
+            self.mobile_settings_open = true;
         }
-    }
-
-    #[cfg(any(target_os = "android", test))]
-    fn draw_mobile_snail_settings_page(&mut self, ui: &mut Ui) {
-        const HEADER_H: f32 = 48.0;
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), HEADER_H),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new("Snail settings")
-                        .size(22.0)
-                        .color(color::TEXT_HEADING),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            SegmentedButton::new("Done", true)
-                                .height(HEADER_H)
-                                .min_width(80.0),
-                        )
-                        .clicked()
-                    {
-                        self.mobile_snail_settings_open = false;
-                    }
-                });
-            },
-        );
-        ui.add_space(8.0);
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::vertical()
-            .id_salt("mobile_snail_settings")
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(color::PANEL_FILL)
-                    .corner_radius(radius::PANEL)
-                    .stroke(Stroke::new(1.0, color::CARD_STROKE))
-                    .inner_margin(space::TOUCH_CARD_PAD)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        self.draw_mobile_snail_settings(ui);
-                    });
-            });
     }
 
     /// Compact, touch-friendly knobs that shape the snail. One knob per row,

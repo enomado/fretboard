@@ -31,8 +31,6 @@ use eframe::egui::{
 };
 
 use super::App;
-#[cfg(any(target_os = "android", test))]
-use super::mobile_split::Part;
 use super::roll_motion::{
     FlingHand,
     Framing,
@@ -501,7 +499,7 @@ const TOUCH_PLOT_FLOOR: f32 = 160.0;
 /// never be seen whole. Worse, it takes the drag (pan) itself, so once scrolled to, it
 /// covered the whole pane and there was nothing left to put a finger on to scroll the page
 /// back. Two touch rows ([`space::TOUCH_H`]) of the pane stay free for exactly that. (The
-/// live roll does not scroll with a page: on the phone it fills its split screen.)
+/// live roll has its own screen on the phone.)
 ///
 /// Measured against the pane's visible rect (`clip_rect` inside its `ScrollArea`), not the
 /// screen, so whatever sits above the pane is already paid for. Never taller than
@@ -602,50 +600,70 @@ impl App {
                 }
 
                 ui.add_space(10.0);
-                self.draw_live_roll(ui, LIVE_PLOT_HEIGHT);
+                self.draw_live_roll(ui, LIVE_PLOT_HEIGHT, Gutters::for_screen(ui.ctx()));
             });
     }
 
-    /// The phone's Pitch Roll, a split panel (`mobile_split`): the screen is the title
-    /// and the roll — as tall as the screen part, which is the whole pane while the
-    /// config is hidden — and the config is the layer switches, the framing switches and
-    /// the detector picker.
     #[cfg(any(target_os = "android", test))]
-    pub(super) fn draw_pitch_roll_part(&mut self, ui: &mut Ui, part: Part) {
-        match part {
-            Part::Screen => {
-                self.take_live_frames(ui);
-                let (pad, radius) = theme::card_pad(ui.ctx(), 14, 22);
-                Frame::new()
-                    .fill(color::PANEL_FILL)
-                    .corner_radius(radius)
-                    .stroke(Stroke::new(1.0_f32, color::CARD_STROKE))
-                    .inner_margin(pad)
-                    .show(ui, |ui| {
-                        title_and_hint(ui, self.pitch_roll.layer);
-                        ui.add_space(10.0);
-                        // Inside the frame `available_height` already ends the card's
-                        // margin above the screen's bottom (egui shrinks a frame's
-                        // content rect by it), so the card ends at the screen's edge.
-                        let height = ui.available_height().max(TOUCH_PLOT_FLOOR);
-                        self.draw_live_roll(ui, height);
-                    });
-            }
-            Part::Config => {
+    pub(super) fn draw_mobile_pitch_roll(&mut self, ui: &mut Ui) {
+        use crate::ui::segmented::SegmentedButton;
+        use crate::ui::tokens::radius;
+
+        self.take_live_frames(ui);
+        if self.mobile_settings_open {
+            if super::workspace::mobile_settings_page(ui, "Piano Roll settings", |ui| {
                 ui.horizontal(|ui| layer_switches(ui, &mut self.pitch_roll.layer));
-                // A row of its own: the phone's config is narrow, and the two pairs are
-                // two different questions — what is under the line, who frames it.
                 ui.horizontal(|ui| framing_switches(ui, &mut self.pitch_roll));
-                // The roll's line is the detector's decision, so which detector draws it
-                // is chosen here too — on the phone the Resonator FFT config, its other
-                // home, is a whole panel away.
                 ui.add_space(8.0);
                 let mut settings = self.audio.analysis_settings();
                 if super::controls::detector_picker(ui, &mut settings) {
                     self.audio.set_analysis_settings(settings);
                 }
+            }) {
+                self.mobile_settings_open = false;
             }
+            return;
         }
+
+        Frame::new()
+            .fill(color::PANEL_FILL)
+            .corner_radius(radius::PANEL)
+            .stroke(Stroke::new(1.0, color::CARD_STROKE))
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), space::TOUCH_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        // The readout follows the same pitch as Tuner and Snail. The
+                        // history below keeps its own low-latency melody frames.
+                        let note = match self.audio.tuner_pitch() {
+                            Ok(Some(pitch)) => {
+                                RichText::new(pitch.note_name)
+                                    .monospace()
+                                    .size(36.0)
+                                    .color(color::TEXT_HEADING)
+                            }
+                            Ok(None) => {
+                                RichText::new("Waiting for signal")
+                                    .size(17.0)
+                                    .color(color::TEXT_HINT)
+                            }
+                            Err(_) => RichText::new("No microphone").size(17.0).color(color::TEXT_HINT),
+                        };
+                        ui.label(note);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(SegmentedButton::action("Roll settings").height(space::TOUCH_H))
+                                .clicked()
+                            {
+                                self.mobile_settings_open = true;
+                            }
+                        });
+                    },
+                );
+                self.draw_live_roll(ui, ui.available_height(), Gutters::LiveMobile);
+            });
     }
 
     /// Keep the live panel running and take the engine's fresh frames into the roll —
@@ -674,11 +692,10 @@ impl App {
     }
 
     /// The live roll itself, `height` tall across the whole width left in `ui`.
-    fn draw_live_roll(&mut self, ui: &mut Ui, height: f32) {
+    fn draw_live_roll(&mut self, ui: &mut Ui, height: f32, gutters: Gutters) {
         let settings = self.audio.analysis_settings();
         let style = settings.accidental;
         let bank = settings.resonator.bank_range();
-        let gutters = Gutters::for_screen(ui.ctx());
         let width = gutters.roll_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
         // Named for TalkBack, and for the phone shell's tests to find the roll by.

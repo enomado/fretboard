@@ -43,6 +43,48 @@ fn system_bar_insets(ctx: &egui::Context) -> Margin {
     ctx.input(|input| input.safe_area_insets().0.into())
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(super) fn mobile_settings_page(ui: &mut Ui, title: &'static str, content: impl FnOnce(&mut Ui)) -> bool {
+    use crate::ui::segmented::SegmentedButton;
+    use crate::ui::tokens::{
+        radius,
+        space,
+    };
+
+    const HEADER_H: f32 = 48.0;
+    let mut done = false;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), HEADER_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(egui::RichText::new(title).size(22.0).color(color::TEXT_HEADING));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                done = ui
+                    .add(
+                        SegmentedButton::new("Done", true)
+                            .height(HEADER_H)
+                            .min_width(80.0),
+                    )
+                    .clicked();
+            });
+        },
+    );
+    ui.add_space(8.0);
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    egui::ScrollArea::vertical().id_salt(title).show(ui, |ui| {
+        Frame::new()
+            .fill(color::PANEL_FILL)
+            .corner_radius(radius::PANEL)
+            .stroke(Stroke::new(1.0, color::CARD_STROKE))
+            .inner_margin(space::TOUCH_CARD_PAD)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                content(ui);
+            });
+    });
+    done
+}
+
 pub(super) struct WorkspaceBehavior<'a> {
     app: &'a mut App,
 }
@@ -326,6 +368,7 @@ impl App {
                 match tab {
                     WorkspaceTab::Tuner => return self.draw_mobile_tuner(ui),
                     WorkspaceTab::ResonatorSnail => return self.draw_mobile_snail(ui),
+                    WorkspaceTab::PitchRoll => return self.draw_mobile_pitch_roll(ui),
                     tab if tab.splits_on_phone() => return self.draw_mobile_split(ui, tab),
                     _ => {}
                 }
@@ -814,6 +857,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mobile_piano_roll_shows_live_notes_history_and_silence() {
+        use std::f32::consts::TAU;
+
+        use crate::audio::AudioEngine;
+        use crate::audio::sample_rate::SampleRate;
+        use crate::audio::test_rig::Rig;
+
+        let rate = SampleRate(48_000);
+        let mut rig = Rig::new(rate);
+        let app = App::with_engine(
+            AudioEngine::with_test_input(rig.links.clone()),
+            Default::default(),
+        );
+        let size = vec2(320.0, 640.0);
+        let mut harness = phone_with(size, app);
+        harness.input_mut().safe_area_insets =
+            Some(eframe::egui::SafeAreaInsets(eframe::egui::epaint::MarginF32 {
+                left:   0.0,
+                right:  0.0,
+                top:    24.0,
+                bottom: 48.0,
+            }));
+        harness.run_steps(2);
+        switch_to(&mut harness, WorkspaceTab::PitchRoll);
+        harness.get_by_label("Waiting for signal");
+        assert!(harness.query_by_label("SWIPE′").is_none());
+        let captures = std::env::var_os("FRETBOARD_PIANO_ROLL_SCREENSHOTS").map(std::path::PathBuf::from);
+        for (hz, note) in [(220.0, "A3"), (261.626, "C4"), (329.628, "E4"), (440.0, "A4")] {
+            if note == "A4" {
+                rig.feed(&vec![0.0; rate.0 as usize], rate);
+                harness.run_steps(2);
+                harness.get_by_label("Waiting for signal");
+            }
+            let samples: Vec<_> = (0..rate.0 * 4 / 5)
+                .map(|n| 0.2 * (TAU * hz * n as f32 / rate.0 as f32).sin())
+                .collect();
+            rig.feed(&samples, rate);
+            harness.run_steps(24);
+            harness.get_by_label(note);
+        }
+
+        let roll = harness.get_by_role_and_label(Role::Image, "Pitch roll").rect();
+        let note = harness.get_by_label("A4").rect();
+        let settings = harness
+            .get_by_role_and_label(Role::Button, "Roll settings")
+            .rect();
+        assert!(note.right() < settings.left() && note.bottom() < roll.top());
+        assert!(settings.bottom() <= roll.top());
+        assert!(
+            roll.width() >= 260.0 && roll.height() >= 390.0 && roll.bottom() <= 592.0,
+            "{roll:?}"
+        );
+        if let Some(dir) = &captures {
+            harness
+                .render()
+                .unwrap()
+                .save(dir.join("320-phrase.png"))
+                .unwrap();
+        }
+
+        tap_at(&mut harness, settings.center());
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Image, "Pitch roll")
+                .is_none()
+        );
+        harness.get_by_role_and_label(Role::Button, "SWIPE′").click();
+        harness.get_by_role_and_label(Role::Button, "manual").click();
+        harness.get_by_role_and_label(Role::Button, "Done").click();
+        harness.run_steps(2);
+        harness.get_by_label("A4");
+
+        for tab in [
+            WorkspaceTab::Tuner,
+            WorkspaceTab::ResonatorSnail,
+            WorkspaceTab::PitchRoll,
+        ] {
+            switch_to(&mut harness, tab);
+            harness.get_by_label("A4");
+        }
+        rig.feed(&vec![0.0; rate.0 as usize], rate);
+        harness.run_steps(2);
+        let waiting = harness.get_by_label("Waiting for signal").rect();
+        assert!(waiting.right() < settings.left() && waiting.bottom() < roll.top());
+        assert!(harness.query_by_label("A4").is_none());
+        if let Some(dir) = &captures {
+            harness.render().unwrap().save(dir.join("320-rest.png")).unwrap();
+        }
+    }
+
     /// REGRESSION: a finger can scroll the take recorder until the take roll is whole on
     /// screen, and the pane keeps a finger's strip beside it to scroll on by.
     ///
@@ -1001,8 +1136,7 @@ mod tests {
 
     /// Each split panel (`mobile_split`) with the node of its screen and one of its
     /// config's controls.
-    const SPLITS: [(WorkspaceTab, &str, &str); 3] = [
-        (WorkspaceTab::PitchRoll, "Pitch roll", "SWIPE′"),
+    const SPLITS: [(WorkspaceTab, &str, &str); 2] = [
         (WorkspaceTab::LiveAnalysis, "Spiral spectrogram", "FFT"),
         (WorkspaceTab::Staff, "Violin staff", "Treble"),
     ];
@@ -1020,8 +1154,7 @@ mod tests {
     /// The phone's split panels (Stas, 2026-10-22: «экран инструмента сверху, его конфиг
     /// снизу, и только если конфиг включён»): the screen is whole on the first screen with
     /// the config under it in portrait and beside it, on the right, in landscape; with the
-    /// config hidden its controls are gone and the screen keeps (the roll: grows into)
-    /// the room.
+    /// config hidden its controls are gone and the screen keeps the room.
     #[test]
     fn split_panels_put_the_screen_over_its_config_and_take_the_room_without_it() {
         for size in PHONES {
@@ -1077,12 +1210,6 @@ mod tests {
                     alone.height() >= screen.height(),
                     "{at}: {alone:?} shrank from {screen:?}"
                 );
-                if tab == WorkspaceTab::PitchRoll && portrait {
-                    assert!(
-                        alone.height() > screen.height() + config.height(),
-                        "{at}: the roll {alone:?} did not take the config's room (was {screen:?})"
-                    );
-                }
             }
         }
     }

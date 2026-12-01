@@ -49,7 +49,7 @@ impl App {
         }
         self.mobile_back_stack.retain(|&left| left != tab);
         self.mobile_back_stack.push(self.mobile_panel);
-        self.mobile_snail_settings_open = false;
+        self.mobile_settings_open = false;
         self.mobile_panel = tab;
     }
 
@@ -81,8 +81,8 @@ impl App {
             let picker_open = super::workspace::picker_open_id();
             if ctx.data(|data| data.get_temp::<bool>(picker_open)) == Some(true) {
                 ctx.data_mut(|data| data.insert_temp(picker_open, false));
-            } else if self.mobile_snail_settings_open {
-                self.mobile_snail_settings_open = false;
+            } else if self.mobile_settings_open {
+                self.mobile_settings_open = false;
             } else if let Some(previous) = self.mobile_back_stack.pop() {
                 self.mobile_panel = previous;
             } else if self.audio.take_wanted() {
@@ -201,7 +201,7 @@ mod tests {
         let tab = harness.state().app.mobile_panel;
         let label = match tab {
             WorkspaceTab::Drone => "Sustained",
-            WorkspaceTab::PitchRoll => "Pitch Roll",
+            WorkspaceTab::PitchRoll => "Pitch roll",
             WorkspaceTab::ResonatorSnail => "Resonator spiral",
             WorkspaceTab::TakeRecorder => "Corpus",
             _ => unreachable!("no screen check for {}", tab.label()),
@@ -230,19 +230,24 @@ mod tests {
     }
 
     #[test]
-    fn back_closes_snail_settings_before_returning_to_tuner() {
-        let mut harness = phone(WorkspaceTab::Tuner);
-        pick(&mut harness, WorkspaceTab::ResonatorSnail);
-        tap(&mut harness, "Snail settings");
-        harness.get_by_role_and_label(Role::Button, "Done");
+    fn back_closes_settings_before_returning_to_tuner() {
+        for (tab, settings) in [
+            (WorkspaceTab::ResonatorSnail, "Snail settings"),
+            (WorkspaceTab::PitchRoll, "Roll settings"),
+        ] {
+            let mut harness = phone(WorkspaceTab::Tuner);
+            pick(&mut harness, tab);
+            tap(&mut harness, settings);
+            harness.get_by_role_and_label(Role::Button, "Done");
 
-        back(&mut harness, 0);
-        assert!(shown(&harness) == WorkspaceTab::ResonatorSnail);
-        assert!(harness.query_by_role_and_label(Role::Button, "Done").is_none());
+            back(&mut harness, 0);
+            assert!(shown(&harness) == tab);
+            assert!(harness.query_by_role_and_label(Role::Button, "Done").is_none());
 
-        back(&mut harness, 0);
-        assert!(harness.state().app.mobile_panel == WorkspaceTab::Tuner);
-        assert!(harness.state().requests.is_empty());
+            back(&mut harness, 0);
+            assert!(harness.state().app.mobile_panel == WorkspaceTab::Tuner);
+            assert!(harness.state().requests.is_empty());
+        }
     }
 
     /// Back retraces the panels the user picked, most recent first, each once — a panel

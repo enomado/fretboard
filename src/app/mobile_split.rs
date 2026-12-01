@@ -58,7 +58,7 @@ impl WorkspaceTab {
     /// Does this panel come as a screen and its config on the phone
     /// ([`App::draw_mobile_part`] draws both)?
     pub(super) fn splits_on_phone(self) -> bool {
-        matches!(self, Self::PitchRoll | Self::LiveAnalysis | Self::Staff)
+        matches!(self, Self::LiveAnalysis | Self::Staff)
     }
 }
 
@@ -79,7 +79,6 @@ impl App {
     /// One part of a split panel: the per-panel dispatch for [`split_screen`].
     fn draw_mobile_part(&mut self, ui: &mut Ui, tab: WorkspaceTab, part: Part) {
         match tab {
-            WorkspaceTab::PitchRoll => self.draw_pitch_roll_part(ui, part),
             WorkspaceTab::LiveAnalysis => self.draw_tuner_part(ui, part),
             WorkspaceTab::Staff => self.draw_staff_part(ui, part),
             tab => unreachable!("{} does not split on the phone", tab.label()),
