@@ -898,10 +898,15 @@ fn draw_graph(painter: &Painter, map: RollMapping, columns: &[RollColumn<'_>]) {
             continue;
         };
         let x = map.x_of(column.age_s);
-        // Clamp to the plot so a note briefly outside the eased window rides the
-        // edge instead of drawing off into space; the window normally keeps it in.
         let Midi(midi) = point.midi;
-        let y = map.y_of(midi).clamp(plot.top(), plot.bottom());
+        let y = map.y_of(midi);
+        let y = if map.gutters == Gutters::LiveMobile {
+            // The plot clips old notes at their actual pitch as auto framing moves.
+            // Pinning them to an edge would draw a false pitch in the history.
+            y
+        } else {
+            y.clamp(plot.top(), plot.bottom())
+        };
         let here = pos2(x, y);
 
         let cents = (midi - midi.round()) * 100.0;
@@ -1027,6 +1032,7 @@ mod tests {
     /// — recorded from inside the frame, because kittest's central panel insets it.
     fn render(
         columns: Vec<RollColumn<'static>>,
+        gutters: Gutters,
         view: (f32, f32),
         time: TimeAxis,
         show_line: bool,
@@ -1041,7 +1047,7 @@ mod tests {
                     draw_pitch_roll(
                         &ui.painter_at(rect),
                         rect,
-                        Gutters::NamesAndMeter,
+                        gutters,
                         &columns,
                         full_bank(),
                         view.0,
@@ -1055,7 +1061,7 @@ mod tests {
             );
         harness.run_steps(2);
         let img = harness.render().expect("wgpu render failed");
-        let map = RollMapping::new(*harness.state(), Gutters::NamesAndMeter, view.0, view.1, time);
+        let map = RollMapping::new(*harness.state(), gutters, view.0, view.1, time);
         (img, map)
     }
 
@@ -1109,6 +1115,36 @@ mod tests {
         img.get_pixel(x.round() as u32, y.round() as u32).0
     }
 
+    #[test]
+    fn mobile_live_roll_clips_old_notes_outside_the_pitch_window() {
+        let note = |age_s, midi| {
+            RollColumn {
+                pitch: Some(PitchPoint {
+                    midi:  Midi(midi),
+                    level: 1.0,
+                }),
+                ..column(age_s)
+            }
+        };
+        let columns = vec![
+            note(8.0, 57.0),
+            note(6.0, 57.0),
+            column(5.0),
+            note(4.0, 64.0),
+            note(2.0, 64.0),
+        ];
+        let (img, map) = render(columns, Gutters::LiveMobile, (60.0, 74.0), LIVE, true);
+        let line_at = |age, y| {
+            let [red, green, _, _] = px(&img, map.x_of(age), y);
+            green.saturating_sub(red) > 40
+        };
+        assert!(line_at(3.0, map.y_of(64.0)), "the in-range E4 is visible");
+        assert!(
+            !line_at(7.0, map.plot().bottom() - 1.0),
+            "the off-screen A3 must remain below the plot"
+        );
+    }
+
     /// A frozen 10 s take, the window on all of it, the playhead `playhead_t` into it.
     fn frozen(playhead_t: f32) -> TimeAxis {
         TimeAxis {
@@ -1131,7 +1167,7 @@ mod tests {
         // the ruler steps by 2 s here, and a playhead on one of its lines would let the
         // test watch the line instead.
         let columns: Vec<RollColumn<'static>> = (0..313).map(|i| column((312 - i) as f32 * 0.016)).collect();
-        let (img, map) = render(columns, (53.0, 79.0), frozen(5.0), false);
+        let (img, map) = render(columns, Gutters::NamesAndMeter, (53.0, 79.0), frozen(5.0), false);
         let plot = map.plot();
         let head_x = map.x_of(0.0);
         assert!(
@@ -1181,7 +1217,7 @@ mod tests {
                 }
             })
             .collect();
-        let (img, map) = render(columns, (53.0, 79.0), frozen(10.0), false);
+        let (img, map) = render(columns, Gutters::NamesAndMeter, (53.0, 79.0), frozen(10.0), false);
         let plot = map.plot();
 
         let (ticks, _) = time_ticks(map);
@@ -1228,7 +1264,7 @@ mod tests {
                 }
             })
             .collect();
-        let (img, map) = render(columns, (53.0, 79.0), time, true);
+        let (img, map) = render(columns, Gutters::NamesAndMeter, (53.0, 79.0), time, true);
         let plot = map.plot();
 
         // Heat is blue well above red; nothing else in a gutter is — the left names are
@@ -1300,7 +1336,7 @@ mod tests {
                 ..column(0.95)
             },
         ];
-        let (img, map) = render(columns, (62.0, 80.0), time, false);
+        let (img, map) = render(columns, Gutters::NamesAndMeter, (62.0, 80.0), time, false);
         let plot = map.plot();
 
         // Bright cyan ink in a row's right-hand label = the meter lit that note.
