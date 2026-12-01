@@ -16,6 +16,13 @@ use super::{
 };
 use crate::ui::tokens::color;
 
+#[cfg(any(target_os = "android", test))]
+pub(super) const MOBILE_SCREENS: [(WorkspaceTab, &str); 3] = [
+    (WorkspaceTab::Tuner, "Tuner"),
+    (WorkspaceTab::ResonatorSnail, "Snail"),
+    (WorkspaceTab::PitchRoll, "Piano Roll"),
+];
+
 /// Раскрыт ли мобильный выбор панели — во временной памяти egui (состояние жеста, не
 /// настройка). Один выбор на приложение — глобальный id, без привязки к месту в дереве;
 /// его же сворачивает кнопка «назад» (`mobile_back`).
@@ -162,7 +169,7 @@ impl App {
             WorkspaceTab::ConfigGeneral => self.draw_general_config_card(ui),
             WorkspaceTab::ConfigFft1 => self.draw_fft1_config_card(ui),
             WorkspaceTab::ConfigResonatorFft => self.draw_resonator_fft_config_card(ui),
-            WorkspaceTab::LiveAnalysis => self.draw_tuner_card(ui),
+            WorkspaceTab::Tuner | WorkspaceTab::LiveAnalysis => self.draw_tuner_card(ui),
             WorkspaceTab::ScaleFinder => self.draw_scale_finder_card(ui),
             WorkspaceTab::ResonatorBank => self.draw_resonator_bank_card(ui),
             WorkspaceTab::ResonatorSnail => self.draw_resonator_snail_card(ui),
@@ -174,39 +181,55 @@ impl App {
         }
     }
 
-    /// Мобильный выбор панели — тот самый «конфиг какую открывать»: выбор пишется
-    /// в `mobile_panel` и переживает перезапуск (персист в RON).
-    ///
-    /// В покое это ОДНА строка «текущая панель ▼». Раньше все 16 панелей стояли
-    /// лентой `horizontal_wrapped` постоянно и занимали 6–8 строк: ≈460 dp из 740 в
-    /// портрете 360 dp и ≈230 из 360 в ландшафте — снейл, панель по умолчанию,
-    /// уезжал под нижний край. Тап по строке раскрывает ВСЕ панели сразу (не
-    /// дропдаун со скроллом: каждая видна и доступна одним тапом), выбор
-    /// сворачивает список обратно. Раскрыт ли список — состояние жеста, а не
-    /// настройка, поэтому живёт во временной памяти egui и не персистится.
-    ///
-    /// Плитки — сетка строками по `columns` штук (каждая строка — обычный
-    /// `horizontal` внутри вертикального layout), а не `horizontal_wrapped`
-    /// с вложенными рядами: см. GOTCHA_egui_layout_width_doubling.
+    /// Основные экраны видны сразу. Прочие инструменты доступны через Panels,
+    /// состояние этого меню живёт только до выбора панели или кнопки «назад».
     #[cfg(any(target_os = "android", test))]
-    fn draw_mobile_panel_picker(&mut self, ui: &mut Ui) {
+    fn draw_mobile_panel_picker(&mut self, ui: &mut Ui) -> bool {
         use crate::ui::segmented::SegmentedButton;
         use crate::ui::tokens::space;
 
         let open_id = picker_open_id();
         let open = ui.data_mut(|data| *data.get_temp_mut_or_default::<bool>(open_id));
-        let arrow = if open { "▲" } else { "▼" };
         let width = ui.available_width();
-        let header = format!("{}  {arrow}", self.mobile_panel.label());
-        let mut toggle = ui
-            .add(
-                SegmentedButton::new(&header, open)
-                    .min_width(width)
-                    .height(space::TOUCH_H),
-            )
-            .clicked();
+        let mut show_tools = open;
+        ui.horizontal(|ui| {
+            let gap = 4.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let panels_width = 70.0;
+            // Piano Roll needs a little more width than the two short names at 320 dp.
+            let piano_roll_extra = 22.0;
+            let screen_width = (width - panels_width - 3.0 * gap - piano_roll_extra) / 3.0;
+            for (tab, label) in MOBILE_SCREENS {
+                let extra = if tab == WorkspaceTab::PitchRoll {
+                    piano_roll_extra
+                } else {
+                    0.0
+                };
+                let button = SegmentedButton::new(label, self.mobile_panel == tab)
+                    .horizontal_padding(8.0)
+                    .min_width(screen_width + extra)
+                    .height(48.0);
+                if ui.add(button).clicked() {
+                    self.open_mobile_panel(tab);
+                    show_tools = false;
+                }
+            }
+            if ui
+                .add(
+                    SegmentedButton::new("Panels", open)
+                        .font_size(13.0)
+                        .horizontal_padding(8.0)
+                        .min_width(panels_width)
+                        .height(48.0),
+                )
+                .clicked()
+            {
+                show_tools = !open;
+            }
+        });
 
-        if open {
+        let tools_visible = show_tools;
+        if tools_visible {
             // Плитки в колонку шириной не меньше MIN_TILE_W (на 360-dp экране — две),
             // а ряд переносится: самая длинная подпись («Config Resonator FFT»,
             // ≈172 dp пилюлей) шире половины узкого экрана и уходит на свою строку,
@@ -216,22 +239,31 @@ impl App {
             let gap = ui.spacing().item_spacing.x;
             let columns = (((width + gap) / (MIN_TILE_W + gap)).floor()).clamp(2.0, 4.0);
             let tile_w = (width - gap * (columns - 1.0)) / columns;
-            ui.horizontal_wrapped(|ui| {
-                for tab in WorkspaceTab::ALL {
-                    let tile = SegmentedButton::new(tab.label(), tab == self.mobile_panel)
-                        .min_width(tile_w)
-                        .height(space::TOUCH_H);
-                    if ui.add(tile).clicked() {
-                        self.open_mobile_panel(tab);
-                        toggle = true;
-                    }
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("mobile_tools")
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for tab in WorkspaceTab::ALL
+                            .into_iter()
+                            .filter(|tab| !MOBILE_SCREENS.iter().any(|(screen, _)| screen == tab))
+                        {
+                            let tile = SegmentedButton::new(tab.label(), tab == self.mobile_panel)
+                                .min_width(tile_w)
+                                .height(space::TOUCH_H);
+                            if ui.add(tile).clicked() {
+                                self.open_mobile_panel(tab);
+                                show_tools = false;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                });
         }
-        if toggle {
-            ui.data_mut(|data| data.insert_temp(open_id, !open));
+        if show_tools != open {
+            ui.data_mut(|data| data.insert_temp(open_id, show_tools));
         }
         ui.add_space(6.0);
+        tools_visible
     }
 
     #[cfg(target_os = "android")]
@@ -251,23 +283,24 @@ impl App {
         }
 
         // Mic permission is driven from here (the first real frame ⇒ the Activity
-        // is resumed and can show the dialog). `request_record_audio` fires once;
-        // on the rising edge of the grant we re-open capture, since the audio
+        // is resumed and can show the dialog). `request_record_audio` fires once.
+        // On the rising edge of the grant we re-open capture, since the audio
         // engine's startup open happened before the user tapped "Allow" — on the
         // input the user chose (restored from the last session), not the default one,
         // which every launch used to switch to here.
         crate::android_perm::request_record_audio();
-        if crate::android_perm::newly_granted() {
+        let granted = crate::android_perm::record_audio_granted();
+        if granted && !self.microphone_granted {
             self.audio.reopen_input();
         }
+        self.microphone_granted = granted;
 
         if self.render_mobile_shell(ui) == ShellRequest::LeaveApp {
             crate::android_perm::move_task_to_back();
         }
     }
 
-    /// Мобильная оболочка целиком — всё, что Android рисует после разрешения на
-    /// микрофон. Отдельно от `render`, чтобы хостовые kittest-тесты гоняли ровно эту
+    /// Мобильная оболочка целиком. Отдельно от `render`, чтобы хостовые kittest-тесты гоняли ровно эту
     /// вёрстку на ширине телефона (JNI-часть `render` на хосте не собирается); по той же
     /// причине выход из приложения по «назад» она не делает сама, а возвращает просьбой.
     #[cfg(any(target_os = "android", test))]
@@ -280,19 +313,22 @@ impl App {
         // the navigation buttons.
         let margin = Margin::same(8) + system_bar_insets(ui.ctx());
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(margin))
+            .frame(Frame::new().fill(color::TAB_BAR_BG).inner_margin(margin))
             .show(ui, |ui| {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(33));
 
-                // «Конфиг какую панель открывать»: одна строка выбора сверху,
-                // активная панель под ней. Одна панель за раз — на узком экране
-                // это максимум места под контент.
-                self.draw_mobile_panel_picker(ui);
+                if self.draw_mobile_panel_picker(ui) {
+                    return;
+                }
 
                 // Панель-пара «экран + его конфиг» — стандартная раскладка телефона
                 // (`mobile_split`): экран сверху, конфиг снизу; скроллит каждая часть сама.
                 let tab = self.mobile_panel;
+                if tab == WorkspaceTab::Tuner {
+                    self.draw_mobile_tuner(ui);
+                    return;
+                }
                 if tab.splits_on_phone() {
                     self.draw_mobile_split(ui, tab);
                     return;
@@ -440,6 +476,7 @@ mod tests {
         App,
         WorkspaceTab,
     };
+    use super::MOBILE_SCREENS;
     use crate::audio::types::MelodyFrame;
     use crate::core_types::pitch::Midi;
     use crate::ui::tokens::space;
@@ -568,16 +605,14 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// REGRESSION: the panel picker is one touch-sized row until tapped, then shows
-    /// every panel at once, each a touch-sized tile on screen, and picking one folds
-    /// it back. It used to be all sixteen panels as a permanent wrapped strip of
-    /// 31 dp text buttons — 6–8 rows, about half a portrait screen — above the panel.
+    /// The navigation stays one touch-sized row. Opening Panels exposes the
+    /// remaining tools as touch-sized tiles, and picking one folds the menu back.
     #[test]
     fn picker_is_one_row_until_tapped_and_then_one_tap_from_every_panel() {
         let size = PHONES[0];
         let mut harness = phone(size, WorkspaceTab::ResonatorSnail);
 
-        let header = harness.get_by_role_and_label(Role::Button, "Resonator Snail  ▼");
+        let header = harness.get_by_role_and_label(Role::Button, "Panels");
         assert!(header.rect().height() >= space::TOUCH_H, "{:?}", header.rect());
         assert!(
             harness.query_by_label("Drone").is_none(),
@@ -586,8 +621,9 @@ mod tests {
 
         header.click();
         harness.run_steps(2);
-        for tab in WorkspaceTab::ALL {
-            let tile = harness.get_by_role_and_label(Role::Button, tab.label());
+        for tab in WorkspaceTab::ALL.into_iter().chain([WorkspaceTab::Tuner]) {
+            let label = mobile_tab_label(tab);
+            let tile = harness.get_by_role_and_label(Role::Button, label);
             let rect = tile.rect();
             assert!(
                 rect.height() >= space::TOUCH_H && rect.right() <= size.x && rect.bottom() <= size.y,
@@ -596,8 +632,7 @@ mod tests {
             );
         }
 
-        // The panel under the unfolded picker still fits the width (the snail's knob
-        // column used to go landscape here, judged by the height the picker left).
+        // Long names can take a whole row, and still fit the phone's width.
         let past: Vec<_> = rects(&harness)
             .into_iter()
             .filter(|(_, _, rect)| rect.right() > size.x + 0.5)
@@ -611,10 +646,92 @@ mod tests {
         harness.run_steps(2);
         assert!(harness.state().mobile_panel == WorkspaceTab::Drone);
         assert!(
-            harness.query_by_label("Pitch Roll").is_none(),
+            harness.query_by_label("Resonator Bank").is_none(),
             "picking a panel folds the picker"
         );
-        harness.get_by_role_and_label(Role::Button, "Drone  ▼");
+        harness.get_by_role_and_label(Role::Button, "Panels");
+    }
+
+    #[test]
+    fn mobile_tuner_shows_live_octaves_offsets_and_silence() {
+        use std::f32::consts::TAU;
+
+        use crate::audio::AudioEngine;
+        use crate::audio::sample_rate::SampleRate;
+        use crate::audio::test_rig::Rig;
+
+        let rate = SampleRate(48_000);
+        let mut rig = Rig::new(rate);
+        let app = App::with_engine(
+            AudioEngine::with_test_input(rig.links.clone()),
+            Default::default(),
+        );
+        let mut harness = phone_with(vec2(320.0, 640.0), app);
+        assert!(harness.state().mobile_panel == WorkspaceTab::Tuner);
+        harness.get_by_label("Waiting for signal");
+
+        let mut previous_right = 0.0;
+        for label in ["Tuner", "Snail", "Piano Roll", "Panels"] {
+            let rect = harness.get_by_role_and_label(Role::Button, label).rect();
+            assert!(rect.left() >= previous_right && rect.right() <= 320.0 && rect.height() >= 48.0);
+            previous_right = rect.right();
+        }
+        let left = harness.get_by_role_and_label(Role::Button, "Tuner").rect().left();
+        assert!((left + previous_right - 320.0).abs() <= 1.0);
+
+        let captures = std::env::var_os("FRETBOARD_TUNER_SCREENSHOTS").map(std::path::PathBuf::from);
+        for (hz, note, expected_cents, direction) in [
+            (220.0, "A3", 0.0, "In tune"),
+            (440.0, "A4", 0.0, "In tune"),
+            (252.7, "B3", 39.9, "Sharp"),
+            (255.7, "C4", -39.7, "Flat"),
+        ] {
+            let samples: Vec<_> = (0..rate.0 * 3 / 5)
+                .map(|n| 0.2 * (TAU * hz * n as f32 / rate.0 as f32).sin())
+                .collect();
+            rig.feed(&samples, rate);
+            let pitch = harness.state().audio.tuner_pitch().unwrap().unwrap();
+            assert!(
+                (pitch.frequency_hz.0 - hz).abs() < 0.8,
+                "{note} at {} Hz",
+                pitch.frequency_hz.0
+            );
+            assert!(
+                (pitch.cents - expected_cents).abs() < 4.0,
+                "{note} at {} cents",
+                pitch.cents
+            );
+            harness.run_steps(2);
+            if let Some(dir) = &captures {
+                harness
+                    .render()
+                    .unwrap()
+                    .save(dir.join(format!("{note}.png")))
+                    .unwrap();
+            }
+            let note_rect = harness.get_by_label(note).rect();
+            assert!(
+                (note_rect.center().x - 160.0).abs() <= 1.0,
+                "{note}: {note_rect:?}"
+            );
+            harness.get_by_label(&format!("{:.1} Hz", pitch.frequency_hz.0));
+            assert!(
+                rects(&harness)
+                    .iter()
+                    .any(|(_, label, _)| label.starts_with(direction))
+            );
+        }
+
+        rig.feed(&vec![0.0; rate.0 as usize / 3], rate);
+        harness.run_steps(2);
+        harness.get_by_label("Waiting for signal");
+        assert!(harness.query_by_label("C4").is_none());
+
+        for (tab, label) in [MOBILE_SCREENS[1], MOBILE_SCREENS[2], MOBILE_SCREENS[0]] {
+            harness.get_by_role_and_label(Role::Button, label).click();
+            harness.run_steps(2);
+            assert!(harness.state().mobile_panel == tab);
+        }
     }
 
     /// The fretboard card stands its neck up on a portrait phone (Stas, 2026-10-22:
@@ -679,9 +796,8 @@ mod tests {
 
     /// The part of the screen the panel scrolls in: under the picker's row.
     fn pane(harness: &Harness<'_, App>, size: Vec2) -> Rect {
-        let header = format!("{}  ▼", harness.state().mobile_panel.label());
         let top = harness
-            .get_by_role_and_label(Role::Button, &header)
+            .get_by_role_and_label(Role::Button, "Panels")
             .rect()
             .bottom();
         Rect::from_min_max(pos2(0.0, top), pos2(size.x, size.y))
@@ -847,8 +963,7 @@ mod tests {
                 // Nothing past the split's right edge (the picker row's: both span the
                 // shell's content width), where each part's scroll area clips. The
                 // snail's A4 row («440.0 Hz») did run past it in a landscape config column.
-                let header = format!("{}  ▼", tab.label());
-                let edge = shown.get_by_role_and_label(Role::Button, &header).rect().right() + 0.5;
+                let edge = shown.get_by_role_and_label(Role::Button, "Panels").rect().right() + 0.5;
                 let past: Vec<_> = rects(&shown)
                     .into_iter()
                     .filter(|(_, _, rect)| rect.right() > edge)
@@ -907,17 +1022,25 @@ mod tests {
         gesture(harness, &[(Finger::FIRST, at, at)], 0);
     }
 
-    /// Go to `tab` the way a user does: tap the picker's row, then the panel's tile.
+    fn mobile_tab_label(tab: WorkspaceTab) -> &'static str {
+        MOBILE_SCREENS
+            .iter()
+            .find(|(screen, _)| *screen == tab)
+            .map_or(tab.label(), |(_, label)| *label)
+    }
+
+    /// Go to `tab` the way a user does, via Panels for additional tools.
     fn switch_to(harness: &mut Harness<'_, App>, tab: WorkspaceTab) {
-        let header = format!("{}  ▼", harness.state().mobile_panel.label());
+        if !MOBILE_SCREENS.iter().any(|(screen, _)| *screen == tab) {
+            let at = harness
+                .get_by_role_and_label(Role::Button, "Panels")
+                .rect()
+                .center();
+            tap_at(harness, at);
+            harness.run_steps(2);
+        }
         let at = harness
-            .get_by_role_and_label(Role::Button, &header)
-            .rect()
-            .center();
-        tap_at(harness, at);
-        harness.run_steps(2);
-        let at = harness
-            .get_by_role_and_label(Role::Button, tab.label())
+            .get_by_role_and_label(Role::Button, mobile_tab_label(tab))
             .rect()
             .center();
         tap_at(harness, at);

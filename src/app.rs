@@ -8,6 +8,8 @@ mod live_analysis;
 mod mobile_back;
 #[cfg(any(target_os = "android", test))]
 mod mobile_split;
+#[cfg(any(target_os = "android", test))]
+mod mobile_tuner;
 mod persist;
 mod pitch_roll_panel;
 mod resonator_panel;
@@ -199,6 +201,7 @@ enum WorkspaceTab {
     ConfigGeneral,
     ConfigFft1,
     ConfigResonatorFft,
+    Tuner,
     LiveAnalysis,
     ScaleFinder,
     ResonatorBank,
@@ -241,6 +244,7 @@ impl WorkspaceTab {
             Self::ConfigGeneral => "Config General",
             Self::ConfigFft1 => "Config FFT1",
             Self::ConfigResonatorFft => "Config Resonator FFT",
+            Self::Tuner => "Tuner",
             Self::LiveAnalysis => "Live analysis",
             Self::ScaleFinder => "Scale Finder",
             Self::ResonatorBank => "Resonator Bank",
@@ -276,9 +280,10 @@ pub struct App {
     pitch_roll: pitch_roll_panel::PitchRoll,
     workspace_tree: Option<egui_tiles::Tree<WorkspaceTab>>,
     /// Какую единственную панель показывать на мобиле (Android). На десктопе не
-    /// влияет ни на что, но персистится вместе с остальными настройками. См.
-    /// `draw_mobile_panel_selector` / мобильный `render`.
+    /// влияет ни на что, но персистится вместе с остальными настройками.
     mobile_panel: WorkspaceTab,
+    #[cfg(target_os = "android")]
+    microphone_granted: bool,
     /// Панели, с которых на телефоне ушли выбором в пикере, последняя — сверху: куда
     /// ведёт кнопка «назад» (`mobile_back`). Каждая панель не больше одного раза, текущей
     /// нет. Навигация сессии, а не настройка, — не персистится: после перезапуска
@@ -381,7 +386,9 @@ impl App {
             staff: staff_panel::StaffTrainer::default(),
             pitch_roll: pitch_roll_panel::PitchRoll::default(),
             workspace_tree: Some(workspace::default_workspace_tree()),
-            mobile_panel: WorkspaceTab::ResonatorSnail,
+            mobile_panel: WorkspaceTab::Tuner,
+            #[cfg(target_os = "android")]
+            microphone_granted: false,
             #[cfg(any(target_os = "android", test))]
             mobile_back_stack: Vec::new(),
             #[cfg(any(target_os = "android", test))]

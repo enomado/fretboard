@@ -10,7 +10,7 @@
 //!
 //! The audio engine opens its capture stream once at startup; on a fresh install
 //! that happens before the user taps "Allow", so the first open fails. The UI
-//! layer watches [`newly_granted`] and re-opens capture on the rising edge.
+//! layer polls [`record_audio_granted`] and re-opens capture on the rising edge.
 
 use std::ffi::{
     CString,
@@ -55,11 +55,9 @@ pub fn alog(msg: &str) {
     unsafe { __android_log_write(6, c"snail".as_ptr(), text.as_ptr()) };
 }
 
-/// We fire the dialog exactly once per process. Re-prompting every frame would be
+/// We fire the dialog once per activity. Re-prompting every frame would be
 /// hostile; a denied user can still grant from Settings.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
-/// Latches once we have observed the grant and told the audio engine to re-open.
-static KICKED: AtomicBool = AtomicBool::new(false);
 
 /// Global ref to the real `NativeActivity` instance, stashed from `android_main`.
 ///
@@ -75,20 +73,11 @@ static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// Stash the `NativeActivity` jobject (from `AndroidApp::activity_as_ptr()`).
 /// Must be called from `android_main` before any permission call.
 ///
-/// Also resets the one-shot latches. `android_main` can run **again** in the same
-/// process with a fresh `AndroidApp` (the pointer is explicitly not `'static`, see
-/// `AndroidApp::activity_as_ptr()` docs), and `REQUESTED`/`KICKED` are process-wide.
-/// Without this reset the second run would see them already set: the dialog would
-/// never be shown, and the rising edge that re-opens capture would never fire — i.e.
-/// silence with no way for the user to fix it. Resetting is safe in both directions:
-/// if the permission is already granted, `request_record_audio` sees that and only
-/// logs, while `newly_granted` fires once more and re-kicks capture, which is exactly
-/// what a new activity needs anyway.
+/// A new activity in the same process can ask for permission again.
 pub fn init_activity(activity: *mut c_void) {
     ACTIVITY.store(activity, Ordering::Relaxed);
     REQUESTED.store(false, Ordering::Relaxed);
-    KICKED.store(false, Ordering::Relaxed);
-    alog("init_activity: activity stashed, permission latches reset");
+    alog("init_activity: activity stashed, permission request reset");
 }
 
 /// Attach the current thread to the JVM that android-activity published in
@@ -138,9 +127,9 @@ pub fn record_audio_granted() -> bool {
 }
 
 /// Fire the system permission dialog at most once. No-op if already granted or
-/// already asked this run. The result is read back via [`newly_granted`].
+/// already asked this run. The result is read back via [`record_audio_granted`].
 pub fn request_record_audio() {
-    if KICKED.load(Ordering::Relaxed) || REQUESTED.swap(true, Ordering::Relaxed) {
+    if REQUESTED.swap(true, Ordering::Relaxed) {
         return;
     }
     if record_audio_granted() {
@@ -195,16 +184,42 @@ pub fn move_task_to_back() {
     alog(&format!("moveTaskToBack: moved = {moved:?}"));
 }
 
-/// Returns `true` exactly once: on the first poll where the permission is seen
-/// granted. The caller uses that rising edge to (re-)open the capture stream.
-/// After it fires once this stays `false` forever (no further JNI polling).
-pub fn newly_granted() -> bool {
-    if KICKED.load(Ordering::Relaxed) {
-        return false;
-    }
-    if record_audio_granted() {
-        KICKED.store(true, Ordering::Relaxed);
-        return true;
-    }
-    false
+/// Open Android's app details so the user can grant microphone permission.
+pub fn open_app_settings() {
+    with_activity(|env, activity| {
+        let package = env
+            .call_method(
+                activity,
+                jni_str!("getPackageName"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let scheme = env.new_string("package")?;
+        let uri = env
+            .call_static_method(
+                jni_str!("android/net/Uri"),
+                jni_str!("fromParts"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;"),
+                &[
+                    JValue::Object(&scheme),
+                    JValue::Object(&package),
+                    JValue::Object(&JObject::null()),
+                ],
+            )?
+            .l()?;
+        let action = env.new_string("android.settings.APPLICATION_DETAILS_SETTINGS")?;
+        let intent = env.new_object(
+            jni_str!("android/content/Intent"),
+            jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
+            &[JValue::Object(&action), JValue::Object(&uri)],
+        )?;
+        env.call_method(
+            activity,
+            jni_str!("startActivity"),
+            jni_sig!("(Landroid/content/Intent;)V"),
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    });
 }

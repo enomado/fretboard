@@ -44,6 +44,8 @@ use super::super::types::{
     TakeOnDisk,
     TunerReading,
 };
+#[cfg(any(target_os = "android", test))]
+use crate::audio::types::TunerPitch;
 use crate::core_types::pitch::PNote;
 
 mod capture;
@@ -222,7 +224,7 @@ impl Default for AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        Self::build(true)
+        Self::build(PipelineLinks::new(DEFAULT_INPUT_GAIN), true)
     }
 
     /// UI-стенд для тестов: то же общее состояние, но **без audio-треда** — ни одно
@@ -231,11 +233,15 @@ impl AudioEngine {
     /// `Drop`; панели видят «ещё нет данных», как до первого кадра с входа.
     #[cfg(test)]
     pub(crate) fn without_device() -> Self {
-        Self::build(false)
+        Self::build(PipelineLinks::new(DEFAULT_INPUT_GAIN), false)
     }
 
-    fn build(spawn_audio_thread: bool) -> Self {
-        let links = PipelineLinks::new(DEFAULT_INPUT_GAIN);
+    #[cfg(test)]
+    pub(crate) fn with_test_input(links: PipelineLinks) -> Self {
+        Self::build(links, false)
+    }
+
+    fn build(links: PipelineLinks, spawn_audio_thread: bool) -> Self {
         let monitor_enabled = Arc::new(AtomicBool::new(false));
         let monitor_gain = Arc::new(AtomicU32::new(MONITOR_DEFAULT_GAIN.to_bits()));
         let input_sample_rate = Arc::new(AtomicU32::new(0));
@@ -294,6 +300,27 @@ impl AudioEngine {
 
     pub fn reading(&self) -> Option<TunerReading> {
         self.links.shared.lock().unwrap().reading.clone()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn tuner_pitch(&self) -> Result<Option<TunerPitch>, String> {
+        let state = self.links.shared.lock().unwrap();
+        if let AudioStatus::Error(error) = &state.status {
+            return Err(error.clone());
+        }
+        // The analysis keeps the last frequency through unvoiced frames for its
+        // other consumers and marks the held value with zero clarity.
+        Ok(state
+            .reading
+            .as_ref()
+            .filter(|reading| reading.clarity > 0.0)
+            .map(|reading| {
+                TunerPitch {
+                    frequency_hz: reading.frequency_hz,
+                    note_name:    reading.note_name.clone(),
+                    cents:        reading.cents,
+                }
+            }))
     }
 
     /// The melody line's recent history: every bank frame newer than `after`,

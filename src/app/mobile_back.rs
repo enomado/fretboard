@@ -116,6 +116,7 @@ mod tests {
         Finger,
         gesture,
     };
+    use crate::app::workspace::MOBILE_SCREENS;
     use crate::app::{
         App,
         WorkspaceTab,
@@ -161,11 +162,14 @@ mod tests {
         harness.run_steps(2);
     }
 
-    /// Pick `tab` the way a finger does: unfold the picker, tap the tile.
+    /// Pick `tab` the way a finger does, using the toolbar or Panels.
     fn pick(harness: &mut Harness<'_, Phone>, tab: WorkspaceTab) {
-        let header = format!("{}  ▼", harness.state().app.mobile_panel.label());
-        tap(harness, &header);
-        tap(harness, tab.label());
+        if let Some((_, label)) = MOBILE_SCREENS.iter().find(|(screen, _)| *screen == tab) {
+            tap(harness, label);
+        } else {
+            tap(harness, "Panels");
+            tap(harness, tab.label());
+        }
         assert!(harness.state().app.mobile_panel == tab);
     }
 
@@ -193,8 +197,14 @@ mod tests {
 
     fn shown(harness: &Harness<'_, Phone>) -> WorkspaceTab {
         let tab = harness.state().app.mobile_panel;
-        // What is on screen, not just the field: the picker's row names the panel.
-        harness.get_by_role_and_label(Role::Button, &format!("{}  ▼", tab.label()));
+        let label = match tab {
+            WorkspaceTab::Drone => "Sustained",
+            WorkspaceTab::PitchRoll => "Pitch Roll",
+            WorkspaceTab::ResonatorSnail => "Resonators",
+            WorkspaceTab::TakeRecorder => "Corpus",
+            _ => unreachable!("no screen check for {}", tab.label()),
+        };
+        harness.get_by_label(label);
         tab
     }
 
@@ -202,12 +212,15 @@ mod tests {
     #[test]
     fn back_folds_the_open_picker_first() {
         let mut harness = phone(WorkspaceTab::Drone);
-        tap(&mut harness, "Drone  ▼");
-        assert!(harness.query_by_label("Pitch Roll").is_some(), "picker unfolded");
+        tap(&mut harness, "Panels");
+        assert!(
+            harness.query_by_label("Resonator Bank").is_some(),
+            "picker unfolded"
+        );
 
         back(&mut harness, 0);
         assert!(
-            harness.query_by_label("Pitch Roll").is_none(),
+            harness.query_by_label("Resonator Bank").is_none(),
             "back left the picker open"
         );
         assert!(shown(&harness) == WorkspaceTab::Drone);
@@ -233,7 +246,7 @@ mod tests {
         while harness.state().requests.is_empty() {
             back(&mut harness, 0);
             retraced.push(shown(&harness));
-            assert!(retraced.len() <= WorkspaceTab::ALL.len(), "back never leaves");
+            assert!(retraced.len() <= WorkspaceTab::ALL.len() + 1, "back never leaves");
         }
         assert!(
             retraced == [Drone, PitchRoll, ResonatorSnail, ResonatorSnail],

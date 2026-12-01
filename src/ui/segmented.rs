@@ -126,6 +126,7 @@ pub struct SegmentedButton<'a> {
     /// Lower bound on width. The pill still grows to fit long labels; this only
     /// stops short labels from collapsing (keeps a row of pills tidy).
     min_width:  f32,
+    h_pad:      f32,
     /// Outer height; [`PILL_HEIGHT`] unless a call site asks for more (see
     /// [`Self::height`]). Never below [`row_band`] when drawn.
     height:     f32,
@@ -150,6 +151,7 @@ impl<'a> SegmentedButton<'a> {
             stroke,
             text_color: color::TEXT_VALUE,
             min_width: 0.0,
+            h_pad: H_PAD,
             height: PILL_HEIGHT,
             font_size: DEFAULT_FONT_SIZE,
             text_dy: 0.0,
@@ -167,6 +169,7 @@ impl<'a> SegmentedButton<'a> {
             stroke: color::IDLE_STROKE,
             text_color: color::TEXT_VALUE,
             min_width: 0.0,
+            h_pad: H_PAD,
             height: PILL_HEIGHT,
             font_size: DEFAULT_FONT_SIZE,
             text_dy: 0.0,
@@ -182,6 +185,7 @@ impl<'a> SegmentedButton<'a> {
             stroke,
             text_color: color::TEXT_VALUE,
             min_width: 0.0,
+            h_pad: H_PAD,
             height: PILL_HEIGHT,
             font_size: DEFAULT_FONT_SIZE,
             text_dy: 0.0,
@@ -201,6 +205,12 @@ impl<'a> SegmentedButton<'a> {
     /// Keep short pills from collapsing below `w` logical px.
     pub fn min_width(mut self, w: f32) -> Self {
         self.min_width = w;
+        self
+    }
+
+    /// Side padding for a dense row whose touch width is already set by `min_width`.
+    pub fn horizontal_padding(mut self, padding: f32) -> Self {
+        self.h_pad = padding;
         self
     }
 
@@ -244,7 +254,7 @@ impl Widget for SegmentedButton<'_> {
             .layout_no_wrap(self.text.to_owned(), font_id.clone(), text_color);
 
         let band_mid = ink_band_mid(ui, &font_id);
-        let width = (galley.size().x + 2.0 * H_PAD).max(self.min_width);
+        let width = (galley.size().x + 2.0 * self.h_pad).max(self.min_width);
         let height = self.height.max(row_band(ui));
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         // Custom-painted, so egui does not know what the pill says; tell

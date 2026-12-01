@@ -16,8 +16,10 @@ pub mod input_route;
 pub(crate) mod sample_rate;
 // The engine wired as the platform layers wire it, for tests that must measure what ships
 // (`core`'s wiring tests, `dsp::pitch_bench`'s melody line).
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 mod test_rig;
+#[cfg(test)]
+pub(crate) mod test_rig;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wav_diagnostic;
 // The engine's public vocabulary: settings, readings, statuses. Imported from here by

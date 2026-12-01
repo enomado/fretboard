@@ -261,6 +261,13 @@ fn select_input_device(host: &cpal::Host, requested: Option<&str>) -> Result<cpa
         {
             return Ok(device);
         }
+        // AAudio can persist its system default as `cpal::aaudio:-1`, which is
+        // returned by default_input_device but absent from input_devices.
+        if let Some(device) = host.default_input_device()
+            && cpal_device_route_id(&device) == requested
+        {
+            return Ok(device);
+        }
         let devices = host
             .input_devices()
             .map_err(|e| format!("Failed to enumerate input devices: {e}"))?;

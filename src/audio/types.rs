@@ -46,6 +46,14 @@ pub struct TunerReading {
     pub note_line:             NoteLine,
 }
 
+/// The live meter needs only the voiced measurement, without cloning its plots and history.
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct TunerPitch {
+    pub(crate) frequency_hz: Hz,
+    pub(crate) note_name:    String,
+    pub(crate) cents:        f32,
+}
+
 /// One finished note on the written line.
 ///
 /// Rides the worker protocol (postcard), not the persisted settings: `PNote` put `u8` on

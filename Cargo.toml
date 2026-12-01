@@ -146,7 +146,7 @@ resources = "android/res"
 strip = "strip"
 
 [package.metadata.android.application]
-label = "Resonator Snail"
+label = "Fretboard"
 theme = "@style/AppTheme"
 
 [package.metadata.android.sdk]
