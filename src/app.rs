@@ -290,6 +290,8 @@ pub struct App {
     /// «назад» с первой же панели выходит из приложения, как у любого Android-приложения.
     #[cfg(any(target_os = "android", test))]
     mobile_back_stack: Vec<WorkspaceTab>,
+    #[cfg(any(target_os = "android", test))]
+    mobile_snail_settings_open: bool,
     /// Показан ли на телефоне конфиг панели под её экраном (`mobile_split`): скрыт —
     /// экран на всю высоту. Решение Стаса 2026-10-22: «конфиг снизу, и только если
     /// включён». Своего переключателя у панелей нет, где ему быть — вопрос Стасу
@@ -391,6 +393,8 @@ impl App {
             microphone_granted: false,
             #[cfg(any(target_os = "android", test))]
             mobile_back_stack: Vec::new(),
+            #[cfg(any(target_os = "android", test))]
+            mobile_snail_settings_open: false,
             #[cfg(any(target_os = "android", test))]
             mobile_config_shown: true,
             take_name: String::new(),

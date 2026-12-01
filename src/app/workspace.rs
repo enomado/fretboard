@@ -32,15 +32,15 @@ pub(super) fn picker_open_id() -> egui::Id {
 }
 
 /// How much of the window the system bars cover, in points — the activity's report on
-/// the device; none in the host kittest harness, whose "screen" has no bars.
+/// the device; the insets supplied by the harness in host tests.
 #[cfg(target_os = "android")]
 fn system_bar_insets(ctx: &egui::Context) -> Margin {
     crate::android_insets::insets(ctx)
 }
 
 #[cfg(all(test, not(target_os = "android")))]
-fn system_bar_insets(_ctx: &egui::Context) -> Margin {
-    Margin::ZERO
+fn system_bar_insets(ctx: &egui::Context) -> Margin {
+    ctx.input(|input| input.safe_area_insets().0.into())
 }
 
 pub(super) struct WorkspaceBehavior<'a> {
@@ -322,16 +322,12 @@ impl App {
                     return;
                 }
 
-                // Панель-пара «экран + его конфиг» — стандартная раскладка телефона
-                // (`mobile_split`): экран сверху, конфиг снизу; скроллит каждая часть сама.
                 let tab = self.mobile_panel;
-                if tab == WorkspaceTab::Tuner {
-                    self.draw_mobile_tuner(ui);
-                    return;
-                }
-                if tab.splits_on_phone() {
-                    self.draw_mobile_split(ui, tab);
-                    return;
+                match tab {
+                    WorkspaceTab::Tuner => return self.draw_mobile_tuner(ui),
+                    WorkspaceTab::ResonatorSnail => return self.draw_mobile_snail(ui),
+                    tab if tab.splits_on_phone() => return self.draw_mobile_split(ui, tab),
+                    _ => {}
                 }
 
                 // Скролл в обе стороны, как у пейна на десктопе: панели рассчитаны
@@ -893,34 +889,119 @@ mod tests {
         assert!(harness.query_by_label_contains("wheel").is_none());
     }
 
-    /// REGRESSION: the snail — the phone's default panel — shows its spiral on the
-    /// first screen, portrait and landscape. Nine knob rows sat above it and the card
-    /// was not in a scroll area, so on 360×740 and on every landscape phone the
-    /// spiral was entirely below the bottom edge and could not be scrolled to.
     #[test]
-    fn snail_spiral_is_on_the_first_screen() {
+    fn mobile_snail_spiral_and_settings_button_fit_before_scrolling() {
         for size in PHONES {
             let harness = phone(size, WorkspaceTab::ResonatorSnail);
             let spiral = harness
                 .get_by_role_and_label(Role::Image, "Resonator spiral")
                 .rect();
-            let screen = Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
-            let visible = spiral.intersect(screen);
-            assert!(
-                visible.width() >= 0.9 * spiral.width() && visible.height() >= 0.6 * spiral.height(),
-                "at {size:?} the spiral {spiral:?} is mostly off screen"
-            );
-            assert!(
-                spiral.height() >= 200.0,
-                "at {size:?} the spiral {spiral:?} is a sliver"
-            );
+            let button = harness
+                .get_by_role_and_label(Role::Button, "Snail settings")
+                .rect();
+            let pane = pane(&harness, size);
+            assert!(pane.contains_rect(spiral) && pane.contains_rect(button));
+            assert!(spiral.width() == spiral.height() && spiral.height() >= 200.0);
+            assert!(button.top() > spiral.bottom() && button.height() >= 48.0);
+            assert!(harness.query_by_label("Spread").is_none());
         }
+    }
+
+    #[test]
+    fn mobile_snail_keeps_the_live_pitch_and_opens_settings_separately() {
+        use std::f32::consts::TAU;
+
+        use crate::audio::AudioEngine;
+        use crate::audio::sample_rate::SampleRate;
+        use crate::audio::test_rig::Rig;
+
+        let rate = SampleRate(48_000);
+        let mut rig = Rig::new(rate);
+        let app = App::with_engine(
+            AudioEngine::with_test_input(rig.links.clone()),
+            Default::default(),
+        );
+        let mut harness = phone_with(vec2(320.0, 640.0), app);
+        harness.input_mut().safe_area_insets =
+            Some(eframe::egui::SafeAreaInsets(eframe::egui::epaint::MarginF32 {
+                left:   0.0,
+                right:  0.0,
+                top:    24.0,
+                bottom: 48.0,
+            }));
+
+        let samples: Vec<_> = (0..rate.0 / 2)
+            .map(|n| 0.2 * (TAU * 440.0 * n as f32 / rate.0 as f32).sin())
+            .collect();
+        rig.feed(&samples, rate);
+        harness.run_steps(2);
+        harness.get_by_label("A4");
+        switch_to(&mut harness, WorkspaceTab::ResonatorSnail);
+        rig.feed(&samples, rate);
+        harness.run_steps(2);
+        let chart = harness
+            .get_by_role_and_label(Role::Image, "Resonator spiral")
+            .rect();
+        let note = harness.get_by_label("A4").rect();
+        let settings = harness
+            .get_by_role_and_label(Role::Button, "Snail settings")
+            .rect();
+        assert!((chart.center() - note.center()).length() <= 1.0);
+        assert!(harness.query_by_label("Spread").is_none());
+        let captures = std::env::var_os("FRETBOARD_SNAIL_SCREENSHOTS").map(std::path::PathBuf::from);
+        let nav = harness.get_by_role_and_label(Role::Button, "Snail").rect();
+        assert!(nav.top() >= 24.0);
+        assert!(
+            chart.width() >= 288.0 && chart.top() > nav.bottom() && settings.bottom() <= 592.0,
+            "chart {chart:?}, settings {settings:?}"
+        );
+        if let Some(dir) = &captures {
+            harness.render().unwrap().save(dir.join("320-snail.png")).unwrap();
+        }
+
+        tap_at(&mut harness, settings.center());
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Image, "Resonator spiral")
+                .is_none()
+        );
+        let spread = harness.get_by_role_and_label(Role::Slider, "Spread").rect();
+        assert!(spread.height() >= space::TOUCH_H);
+        let nudge = harness.get_by_role_and_label(Role::Button, "+").rect();
+        let before = harness.state().audio.analysis_settings().concert_pitch_hz.0;
+        tap_at(&mut harness, nudge.center());
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().audio.analysis_settings().concert_pitch_hz.0,
+            before + 0.5
+        );
+        if let Some(dir) = &captures {
+            harness
+                .render()
+                .unwrap()
+                .save(dir.join("320-settings.png"))
+                .unwrap();
+        }
+
+        let done = harness.get_by_role_and_label(Role::Button, "Done").rect();
+        assert!(done.height() >= 48.0);
+        tap_at(&mut harness, done.center());
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::Image, "Resonator spiral")
+                .rect(),
+            chart
+        );
+        harness.get_by_label("A4");
+        switch_to(&mut harness, WorkspaceTab::Tuner);
+        harness.get_by_label("A4");
     }
 
     /// Each split panel (`mobile_split`) with the node of its screen and one of its
     /// config's controls.
-    const SPLITS: [(WorkspaceTab, &str, &str); 4] = [
-        (WorkspaceTab::ResonatorSnail, "Resonator spiral", "Spread"),
+    const SPLITS: [(WorkspaceTab, &str, &str); 3] = [
         (WorkspaceTab::PitchRoll, "Pitch roll", "SWIPE′"),
         (WorkspaceTab::LiveAnalysis, "Spiral spectrogram", "FFT"),
         (WorkspaceTab::Staff, "Violin staff", "Treble"),
@@ -962,7 +1043,6 @@ mod tests {
                 );
                 // Nothing past the split's right edge (the picker row's: both span the
                 // shell's content width), where each part's scroll area clips. The
-                // snail's A4 row («440.0 Hz») did run past it in a landscape config column.
                 let edge = shown.get_by_role_and_label(Role::Button, "Panels").rect().right() + 0.5;
                 let past: Vec<_> = rects(&shown)
                     .into_iter()

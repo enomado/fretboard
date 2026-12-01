@@ -10,8 +10,6 @@ use eframe::egui::{
     vec2,
 };
 
-#[cfg(any(target_os = "android", test))]
-use super::mobile_split::Part;
 use super::{
     App,
     card_header,
@@ -42,7 +40,10 @@ use crate::ui::snail::{
 };
 use crate::ui::tokens::color;
 #[cfg(any(target_os = "android", test))]
-use crate::ui::tokens::space;
+use crate::ui::tokens::{
+    radius,
+    space,
+};
 use crate::ui::{
     plot_text,
     theme,
@@ -51,23 +52,6 @@ use crate::ui::{
 
 impl App {
     pub(super) fn draw_resonator_snail_card(&mut self, ui: &mut Ui) {
-        self.draw_resonator_snail_card_inner(ui, false);
-    }
-
-    /// The phone's snail, a split panel (`mobile_split`): the screen is this card with
-    /// the spiral sized to it, the config the knob strip — the phone has no other place
-    /// for these knobs (no Controls/Config tabs beside it).
-    #[cfg(any(target_os = "android", test))]
-    pub(super) fn draw_mobile_snail_part(&mut self, ui: &mut Ui, part: Part) {
-        match part {
-            Part::Screen => self.draw_resonator_snail_card_inner(ui, true),
-            Part::Config => self.draw_mobile_snail_settings(ui),
-        }
-    }
-
-    /// The snail card. `mobile` = the phone's screen part: compact header, card margins
-    /// for a finger's screen, the spiral sized to the screen (`draw_mobile_spiral`).
-    fn draw_resonator_snail_card_inner(&mut self, ui: &mut Ui, mobile: bool) {
         self.audio.request_resonator(); // потребитель банка → держим его «нужным»
         let reading = self.audio.resonator_reading();
         let reading_ref = reading.as_ref();
@@ -79,31 +63,20 @@ impl App {
             .stroke(Stroke::new(1.0_f32, color::CARD_STROKE))
             .inner_margin(pad)
             .show(ui, |ui| {
-                if mobile {
-                    // The screen of a split panel: the card is the whole screen, down to
-                    // the config, not a box floating over a gap (`mobile_split`).
-                    ui.set_min_height(ui.available_height());
-                }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("Resonators")
-                                .size(if mobile { 19.0 } else { 20.0 })
+                                .size(20.0)
                                 .color(color::TEXT_HEADING),
                         );
-                        // The long subtitle is a single non-wrapping line — on the
-                        // phone it would distend the frame past the screen's right
-                        // edge, so the compact (mobile) header drops it.
-                        if !mobile {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Alexandre Francois's Resonate bank, streamed into our pitch spiral",
-                                )
-                                .color(color::TEXT_HINT),
-                            );
-                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Alexandre Francois's Resonate bank, streamed into our pitch spiral",
+                            )
+                            .color(color::TEXT_HINT),
+                        );
                     });
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(reading) = reading_ref {
                             pill(ui, &format!("{} bins", reading.spectrum.len()));
@@ -113,7 +86,7 @@ impl App {
                     });
                 });
 
-                ui.add_space(if mobile { 6.0 } else { 12.0 });
+                ui.add_space(12.0);
                 let chart = SpiralChart {
                     title:             "Resonator spiral",
                     // Dropped where it does not fit beside the title (`plot_text::draw_title`).
@@ -126,18 +99,98 @@ impl App {
                     empty_message:     "The resonator bank is empty",
                     active_note_label: "bank focus",
                 };
-                #[cfg(any(target_os = "android", test))]
-                if mobile {
-                    draw_mobile_spiral(ui, chart, &self.audio.analysis_settings());
-                    return;
-                }
-                snail::draw_spiral_chart_sized(
-                    ui,
-                    chart,
-                    &self.audio.analysis_settings(),
-                    snail::SPIRAL_MIN_HEIGHT,
-                    f32::INFINITY,
+                snail::draw_spiral_chart(ui, chart, &self.audio.analysis_settings());
+            });
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn draw_mobile_snail(&mut self, ui: &mut Ui) {
+        self.audio.request_resonator();
+        if self.mobile_snail_settings_open {
+            self.draw_mobile_snail_settings_page(ui);
+            return;
+        }
+
+        const BUTTON_H: f32 = 48.0;
+        const GAP: f32 = 12.0;
+        let pane = ui.available_rect_before_wrap();
+        let side = pane.width().min(pane.height() - BUTTON_H - GAP).clamp(0.0, 450.0);
+        let center = pane.center() - vec2(0.0, (BUTTON_H + GAP) / 2.0);
+        let card = Rect::from_center_size(center, vec2(side, side));
+        let settings_button = Rect::from_center_size(
+            pos2(center.x, card.bottom() + GAP + BUTTON_H / 2.0),
+            vec2(144.0, BUTTON_H),
+        );
+
+        let reading = self.audio.resonator_reading();
+        ui.allocate_rect(pane, Sense::hover());
+        snail::draw_mobile_chart(ui, card, reading.as_ref(), &self.audio.analysis_settings());
+
+        let pitch = self.audio.tuner_pitch().ok().flatten();
+        let (note, ink) = pitch.as_ref().map_or(("—", color::TEXT_HINT), |pitch| {
+            (&pitch.note_name, color::TEXT_HEADING)
+        });
+        let note = egui::RichText::new(note)
+            .monospace()
+            .size((side * 0.087).min(34.0))
+            .color(ink);
+        ui.place(
+            Rect::from_center_size(center, vec2(side * 0.26, side * 0.18)),
+            egui::Label::new(note).extend().selectable(false),
+        );
+        if ui
+            .place(
+                settings_button,
+                SegmentedButton::action("Snail settings")
+                    .height(BUTTON_H)
+                    .min_width(144.0),
+            )
+            .clicked()
+        {
+            self.mobile_snail_settings_open = true;
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn draw_mobile_snail_settings_page(&mut self, ui: &mut Ui) {
+        const HEADER_H: f32 = 48.0;
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), HEADER_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("Snail settings")
+                        .size(22.0)
+                        .color(color::TEXT_HEADING),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            SegmentedButton::new("Done", true)
+                                .height(HEADER_H)
+                                .min_width(80.0),
+                        )
+                        .clicked()
+                    {
+                        self.mobile_snail_settings_open = false;
+                    }
+                });
+            },
+        );
+        ui.add_space(8.0);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical()
+            .id_salt("mobile_snail_settings")
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(color::PANEL_FILL)
+                    .corner_radius(radius::PANEL)
+                    .stroke(Stroke::new(1.0, color::CARD_STROKE))
+                    .inner_margin(space::TOUCH_CARD_PAD)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.draw_mobile_snail_settings(ui);
+                    });
             });
     }
 
@@ -188,7 +241,7 @@ impl App {
             // egui sizes a slider by `interact_size.y`, not by `add_sized` (it wraps
             // itself in a `horizontal`): see `ui::slider_row`.
             changed |= theme::finger_sized(ui, |ui| {
-                ui.spacing_mut().slider_width = 104.0;
+                ui.spacing_mut().slider_width = 90.0;
                 ui.add(egui::Slider::new(a4, 400.0..=466.0).show_value(false))
             })
             .labelled_by(a4_caption.id)
@@ -490,18 +543,12 @@ impl App {
     }
 }
 
-/// The phone's spiral: round and as big as the screen part allows — a square of the
+/// Live analysis on the phone: a square of the
 /// screen's width or of what is left of its height, whichever is less, centred. Under
 /// `SPIRAL_FLOOR` (the picker unfolded over a short screen) the chart keeps the floor
 /// and the screen scrolls, rather than shrinking into an unreadable dot.
-///
-/// The knobs are not in this card any more: they are the split's config
-/// (`mobile_split`). Stacked above the spiral in one card they used to push it off a
-/// 360×740 screen entirely. Live analysis draws its spiral on the phone this way too.
 pub(super) fn draw_mobile_spiral(ui: &mut Ui, chart: SpiralChart<'_>, settings: &AnalysisSettings) {
-    // A 360 dp-tall landscape screen leaves the snail's spiral ≈232 dp under the card's
-    // header and Live analysis's ≈167 under its header and level meter; the old 240
-    // pushed both off the bottom there.
+    // A 360 dp-tall landscape screen leaves ≈167 dp under the header and meter.
     const SPIRAL_FLOOR: f32 = 150.0;
     let available = ui.available_size_before_wrap();
     let side = available.y.max(SPIRAL_FLOOR).min(available.x);

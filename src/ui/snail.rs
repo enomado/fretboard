@@ -7,6 +7,7 @@ use eframe::egui::{
     self,
     Color32,
     FontId,
+    Painter,
     Rect,
     Sense,
     Stroke,
@@ -16,8 +17,12 @@ use eframe::egui::{
 };
 
 use crate::audio::types::AnalysisSettings;
+#[cfg(any(target_os = "android", test))]
+use crate::audio::types::ResonatorReading;
 use crate::ui::plot_text;
 use crate::ui::tokens::color;
+#[cfg(any(target_os = "android", test))]
+use crate::ui::tokens::radius;
 
 /// One frame's worth of data to render on the spiral, plus the cosmetic strings.
 /// Borrows everything — the caller owns the audio reading it is sliced from.
@@ -31,6 +36,14 @@ pub struct SpiralChart<'a> {
     pub waiting_message:   &'a str,
     pub empty_message:     &'a str,
     pub active_note_label: &'a str,
+}
+
+#[derive(Default)]
+struct SpiralData<'a> {
+    spectrum:    &'a [f32],
+    waterfall:   &'a [Vec<f32>],
+    note_labels: &'a [String],
+    active_note: Option<&'a str>,
 }
 
 /// Default min-height floor below which the desktop spiral viz gets cramped
@@ -104,6 +117,64 @@ pub fn draw_spiral_chart_sized(
         return;
     }
 
+    let data = SpiralData {
+        spectrum,
+        waterfall: chart.waterfall,
+        note_labels: chart.note_labels,
+        active_note: chart.active_note,
+    };
+    if let Some(active_note) = paint_spiral(&painter, viz_rect, data, settings, false) {
+        painter.text(
+            pos2(rect.left() + 14.0, rect.bottom() - 14.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{} {active_note}", chart.active_note_label),
+            FontId::proportional(12.0),
+            color::TEXT_ACTIVE_NOTE,
+        );
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn draw_mobile_chart(
+    ui: &Ui,
+    rect: Rect,
+    reading: Option<&ResonatorReading>,
+    settings: &AnalysisSettings,
+) {
+    ui.interact(rect, ui.scope_id().with("mobile_snail_chart"), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Resonator spiral"));
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        radius::PANEL,
+        color::PANEL_FILL,
+        Stroke::new(1.0, color::CARD_STROKE),
+        egui::StrokeKind::Inside,
+    );
+    let data = reading.map_or_else(SpiralData::default, |reading| {
+        SpiralData {
+            spectrum:    &reading.spectrum,
+            waterfall:   &reading.waterfall,
+            note_labels: &reading.note_labels,
+            active_note: None,
+        }
+    });
+    let _ = paint_spiral(&painter, rect.shrink(10.0), data, settings, true);
+}
+
+fn paint_spiral<'a>(
+    painter: &Painter,
+    viz_rect: Rect,
+    data: SpiralData<'a>,
+    settings: &AnalysisSettings,
+    mobile: bool,
+) -> Option<&'a str> {
+    let SpiralData {
+        spectrum,
+        waterfall,
+        note_labels,
+        active_note,
+    } = data;
     let square = viz_rect.width().min(viz_rect.height());
     // Scale all fixed-pixel cosmetics (label fonts, dot radii, rings) with the
     // drawn diameter so they keep their proportions at any pane size. Clamped to
@@ -112,18 +183,37 @@ pub fn draw_spiral_chart_sized(
     let chart_rect = Rect::from_center_size(viz_rect.center(), vec2(square, square));
     let center = chart_rect.center();
     let inner_radius = square * 0.12;
-    // The pitch-class labels sit at `outer_radius + 20*scale` and are centre-
-    // aligned, so they reach about `outer_radius + 20*scale + half a glyph` from
-    // the centre. The bare 0.47 factor leaves only 0.03*square of headroom — far
-    // less than this band once `scale` grows. On the *constrained* axis (height,
-    // when the pane is stretched wide) `square == viz_height`, so the C label at
-    // the top and the Gb label at the bottom landed outside the clip rect and
-    // vanished. Reserve the whole label band so the snail AND its ring of labels
-    // fit on the tight axis (the loose axis only ever has more room to spare).
-    let label_band = 20.0 * scale + 18.0 * scale * 0.6;
-    let outer_radius = (square * 0.47).min(square * 0.5 - label_band);
-    let semitone_count = chart.note_labels.len().max(1);
-    let spiral_bin_count = spectrum.len().max(1);
+    let label_size = if mobile {
+        (18.0 * scale).clamp(14.0, 22.0)
+    } else {
+        18.0 * scale
+    };
+    let labels: [_; 12] = std::array::from_fn(|pitch_class| {
+        painter.layout_no_wrap(
+            settings.accidental.pitch_class_name(pitch_class).to_owned(),
+            FontId::proportional(label_size),
+            pitch_class_color(pitch_class),
+        )
+    });
+    // A centered label extends past its spoke in both axes. Reserve the larger
+    // half-extent so the whole label fits even on the chart's constrained axis.
+    let label_extent = labels
+        .iter()
+        .map(|label| label.size().max_elem() * 0.5)
+        .fold(0.0, f32::max);
+    let label_gap = if mobile { label_extent + 5.0 } else { 20.0 * scale };
+    let outer_radius = (square * 0.47)
+        .min(square * 0.5 - label_gap - label_extent)
+        .max(inner_radius);
+    let (semitone_count, pitch_class_offset) = if note_labels.is_empty() {
+        let bank = settings.resonator.bank_range();
+        (bank.semitones() + 1, usize::from(bank.lo().as_u8() % 12))
+    } else {
+        (
+            note_labels.len(),
+            note_label_pitch_class(&note_labels[0]).unwrap_or(0),
+        )
+    };
     // The bins→semitone divisor must come from the length of the data actually
     // being drawn, not from a single per-frame count. A waterfall row can have
     // been captured at a different resolution than the live spectrum: toggling
@@ -131,19 +221,12 @@ pub fn draw_spiral_chart_sized(
     // while the history keeps the older rows. A shared divisor would reinterpret
     // those stale rows at the wrong scale and splay them onto bogus radii.
     let live_bins_per_semitone = bins_per_semitone(spectrum.len(), semitone_count);
-    let pitch_class_offset = chart
-        .note_labels
-        .first()
-        .and_then(|label| note_label_pitch_class(label))
-        .unwrap_or(0);
     let radius_step = if semitone_count > 1 {
         (outer_radius - inner_radius) / (semitone_count - 1) as f32
     } else {
         0.0
     };
-    let active_index = chart
-        .active_note
-        .and_then(|note| chart.note_labels.iter().position(|label| label == note));
+    let active_index = active_note.and_then(|note| note_labels.iter().position(|label| label == note));
 
     painter.circle_filled(
         center,
@@ -160,11 +243,10 @@ pub fn draw_spiral_chart_sized(
         );
     }
 
-    for pitch_class in 0..12 {
-        let pitch_label = settings.accidental.pitch_class_name(pitch_class);
+    for (pitch_class, label) in labels.into_iter().enumerate() {
         let angle = pitch_class_angle(pitch_class);
         let direction = vec2(angle.cos(), angle.sin());
-        let label_pos = center + direction * (outer_radius + 20.0 * scale);
+        let label_pos = center + direction * (outer_radius + label_gap);
         let spoke_color = pitch_class_color(pitch_class);
         let spoke_stroke = if Some(pitch_class) == active_index.map(|index| (pitch_class_offset + index) % 12)
         {
@@ -180,22 +262,23 @@ pub fn draw_spiral_chart_sized(
             ],
             spoke_stroke,
         );
-        painter.text(
-            label_pos,
-            egui::Align2::CENTER_CENTER,
-            pitch_label,
-            FontId::proportional(18.0 * scale),
-            spoke_color,
-        );
+        painter.galley(label_pos - label.size() * 0.5, label, spoke_color);
     }
 
-    let spiral_points: Vec<_> = (0..spiral_bin_count)
+    // Before the bank's first frame, sample the same guide curve at eight
+    // points per semitone. Live bins and history keep their own resolutions.
+    let (curve_points, curve_bins_per_semitone) = if spectrum.is_empty() {
+        (8 * (semitone_count - 1) + 1, 8.0)
+    } else {
+        (spectrum.len(), live_bins_per_semitone)
+    };
+    let spiral_points: Vec<_> = (0..curve_points)
         .map(|index| {
             spiral_point_fractional(
                 center,
                 inner_radius,
                 radius_step,
-                index as f32 / live_bins_per_semitone,
+                index as f32 / curve_bins_per_semitone,
                 pitch_class_offset as f32,
             )
         })
@@ -205,8 +288,8 @@ pub fn draw_spiral_chart_sized(
         Stroke::new(1.1_f32, SPIRAL_CURVE),
     ));
 
-    for (history_index, row) in chart.waterfall.iter().enumerate() {
-        let age = history_index as f32 / chart.waterfall.len().max(1) as f32;
+    for (history_index, row) in waterfall.iter().enumerate() {
+        let age = history_index as f32 / waterfall.len() as f32;
         // Per-row divisor: this row may pre-date a resolution change, so its bins
         // are scaled by its own length — not the live spectrum's.
         let row_bins_per_semitone = bins_per_semitone(row.len(), semitone_count);
@@ -263,7 +346,7 @@ pub fn draw_spiral_chart_sized(
         painter.circle_filled(position, core_radius, color);
     }
 
-    if let Some(active_index) = active_index {
+    active_index.map(|active_index| {
         let active_position = spiral_point_fractional(
             center,
             inner_radius,
@@ -281,14 +364,8 @@ pub fn draw_spiral_chart_sized(
                 Color32::from_rgba_unmultiplied(active_color.r(), active_color.g(), active_color.b(), 100),
             ),
         );
-        painter.text(
-            pos2(rect.left() + 14.0, rect.bottom() - 14.0),
-            egui::Align2::LEFT_BOTTOM,
-            format!("{} {}", chart.active_note_label, chart.note_labels[active_index]),
-            FontId::proportional(12.0),
-            color::TEXT_ACTIVE_NOTE,
-        );
-    }
+        note_labels[active_index].as_str()
+    })
 }
 
 /// Angle of a pitch-class spoke. C sits at the top (-π/2) and the circle runs

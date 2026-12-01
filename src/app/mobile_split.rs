@@ -35,13 +35,11 @@ use crate::ui::tokens::color;
 
 /// The most of the pane's height the config may take in portrait. The screen is what the
 /// panel is for, so a config taller than this scrolls in its own area instead of
-/// squeezing the screen further. At 0.4 a 360×740 portrait still gives the snail a
-/// full-width spiral (≈400 of the ≈670 dp pane).
+/// squeezing the screen further.
 const CONFIG_SHARE: f32 = 0.4;
 /// The most of the pane's width the config may take in landscape. Wider than the portrait
-/// share: the snail's widest knob row (A4: −, slider, +, «440.0 Hz») is ≈294 dp with its
-/// card, past 0.4 of a 740 dp landscape pane; the screen keeps the rest, and the content
-/// narrower than the cap (the roll's two switches) takes only its own width anyway.
+/// share, to leave enough room for the control rows on short screens. Content
+/// narrower than the cap (the roll's two switches) takes only its own width.
 const CONFIG_SHARE_WIDE: f32 = 0.45;
 
 /// Space between the screen and the config card.
@@ -60,10 +58,7 @@ impl WorkspaceTab {
     /// Does this panel come as a screen and its config on the phone
     /// ([`App::draw_mobile_part`] draws both)?
     pub(super) fn splits_on_phone(self) -> bool {
-        matches!(
-            self,
-            Self::ResonatorSnail | Self::PitchRoll | Self::LiveAnalysis | Self::Staff
-        )
+        matches!(self, Self::PitchRoll | Self::LiveAnalysis | Self::Staff)
     }
 }
 
@@ -84,7 +79,6 @@ impl App {
     /// One part of a split panel: the per-panel dispatch for [`split_screen`].
     fn draw_mobile_part(&mut self, ui: &mut Ui, tab: WorkspaceTab, part: Part) {
         match tab {
-            WorkspaceTab::ResonatorSnail => self.draw_mobile_snail_part(ui, part),
             WorkspaceTab::PitchRoll => self.draw_pitch_roll_part(ui, part),
             WorkspaceTab::LiveAnalysis => self.draw_tuner_part(ui, part),
             WorkspaceTab::Staff => self.draw_staff_part(ui, part),
@@ -134,7 +128,7 @@ pub(super) fn split_screen<T>(
     };
     let content = ui
         .scope_builder(UiBuilder::new().max_rect(config_rect), |ui| {
-            // A solid bar while the config overflows its share (the snail's knobs do).
+            // A solid bar while the config overflows its share.
             // egui's floating bar shows only under a hovering pointer, which a finger never
             // is, and a config cut mid-screen — unlike a page cut at the screen's edge —
             // does not look like it goes on: its last row was simply missing.

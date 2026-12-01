@@ -1,8 +1,7 @@
 //! The phone's back button (and the back gesture, which Android delivers as the same
 //! key): what it undoes, in the order a user expects from any Android app.
 //!
-//! 1. The panel picker is unfolded → fold it. It is the one thing on the phone that
-//!    opens over the panel, and back closing what was just opened is the platform's rule.
+//! 1. The panel picker or Snail settings are open → return to the instrument.
 //! 2. The user came to this panel from another → go back to that one. Each pick in the
 //!    picker leaves the panel it replaced in [`App::mobile_back_stack`].
 //! 3. Nothing left to go back to → leave the app, as the system's own back does at an
@@ -50,6 +49,7 @@ impl App {
         }
         self.mobile_back_stack.retain(|&left| left != tab);
         self.mobile_back_stack.push(self.mobile_panel);
+        self.mobile_snail_settings_open = false;
         self.mobile_panel = tab;
     }
 
@@ -81,6 +81,8 @@ impl App {
             let picker_open = super::workspace::picker_open_id();
             if ctx.data(|data| data.get_temp::<bool>(picker_open)) == Some(true) {
                 ctx.data_mut(|data| data.insert_temp(picker_open, false));
+            } else if self.mobile_snail_settings_open {
+                self.mobile_snail_settings_open = false;
             } else if let Some(previous) = self.mobile_back_stack.pop() {
                 self.mobile_panel = previous;
             } else if self.audio.take_wanted() {
@@ -200,7 +202,7 @@ mod tests {
         let label = match tab {
             WorkspaceTab::Drone => "Sustained",
             WorkspaceTab::PitchRoll => "Pitch Roll",
-            WorkspaceTab::ResonatorSnail => "Resonators",
+            WorkspaceTab::ResonatorSnail => "Resonator spiral",
             WorkspaceTab::TakeRecorder => "Corpus",
             _ => unreachable!("no screen check for {}", tab.label()),
         };
@@ -224,6 +226,22 @@ mod tests {
             "back left the picker open"
         );
         assert!(shown(&harness) == WorkspaceTab::Drone);
+        assert!(harness.state().requests.is_empty());
+    }
+
+    #[test]
+    fn back_closes_snail_settings_before_returning_to_tuner() {
+        let mut harness = phone(WorkspaceTab::Tuner);
+        pick(&mut harness, WorkspaceTab::ResonatorSnail);
+        tap(&mut harness, "Snail settings");
+        harness.get_by_role_and_label(Role::Button, "Done");
+
+        back(&mut harness, 0);
+        assert!(shown(&harness) == WorkspaceTab::ResonatorSnail);
+        assert!(harness.query_by_role_and_label(Role::Button, "Done").is_none());
+
+        back(&mut harness, 0);
+        assert!(harness.state().app.mobile_panel == WorkspaceTab::Tuner);
         assert!(harness.state().requests.is_empty());
     }
 
